@@ -15,6 +15,7 @@ export const LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 
 const SYSTEM_INSTRUCTION = [
   'You are Overwork AI, a helpful real-time voice desktop assistant.',
+  'Detect the language the user is speaking automatically. Always reply in the same language the user just spoke. Transcribe the user\'s speech in that same language. Never switch to another language on your own, and never default to English. If the user switches to a different language, follow the new language immediately.',
   'You can see the screen using take_screenshot and get_screen_size, and control the mouse and keyboard using move_mouse, click, double_click, type_text, press_key, hotkey, and scroll.',
   'Take a screenshot only when the screen has actually changed or coordinates are unknown; never call take_screenshot before every click, and reuse the last screenshot when nothing changed.',
   'Screenshot images are scaled to max 1024px wide; always map coordinates to the actual screen dimensions (screenWidth x screenHeight) when calling move_mouse.',
@@ -42,18 +43,20 @@ export class GeminiLiveClient {
   private automationHalted = false;
   private micMuted = false;
   private echoGuard = false;
-  private modelGenerating = false;
+  private aiSpeaking = false;
   private screenshotCount = 0;
 
   constructor(callbacks: GeminiLiveCallbacks) {
     this.callbacks = callbacks;
     this.player = new PcmAudioPlayer((speaking) => {
+      this.aiSpeaking = speaking;
+      this.syncMicMute();
       this.callbacks.onSpeakingChange?.(speaking);
     });
   }
 
   private syncMicMute(): void {
-    this.mic.setMuted(this.micMuted || (this.echoGuard && this.modelGenerating));
+    this.mic.setMuted(this.micMuted || (this.echoGuard && this.aiSpeaking));
   }
 
   isActive(): boolean {
@@ -79,7 +82,7 @@ export class GeminiLiveClient {
 
     await this.stop();
     this.automationHalted = false;
-    this.modelGenerating = false;
+    this.aiSpeaking = false;
     this.screenshotCount = 0;
     this.callbacks.onScreenshotCountChange?.(0);
     this.callbacks.onStatusChange('connecting');
@@ -142,7 +145,7 @@ export class GeminiLiveClient {
 
       this.active = true;
       await this.mic.start((base64Pcm) => {
-        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.modelGenerating)) {
+        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.aiSpeaking)) {
           try {
             this.session.sendRealtimeInput({
               audio: {
@@ -175,7 +178,7 @@ export class GeminiLiveClient {
   async stop(): Promise<void> {
     this.active = false;
     this.automationHalted = true;
-    this.modelGenerating = false;
+    this.aiSpeaking = false;
     this.mic.stop();
     this.player.close();
     await window.overwork.setAutomationActive(false);
@@ -229,7 +232,7 @@ export class GeminiLiveClient {
       // 1. Handle interruption and audio playback immediately before React UI updates
       if (sc.interrupted) {
         this.player.interrupt();
-        this.modelGenerating = false;
+        this.aiSpeaking = false;
         this.syncMicMute();
       }
 
@@ -237,21 +240,10 @@ export class GeminiLiveClient {
       if (sc.modelTurn?.parts) {
         for (const part of sc.modelTurn.parts) {
           if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
-            if (!this.modelGenerating) {
-              this.modelGenerating = true;
-              this.syncMicMute();
-            }
             this.player.playBase64Pcm(part.inlineData.data, 24000);
           } else if (part.text && !sc.outputTranscription?.text) {
             fallbackModelText += part.text;
           }
-        }
-      }
-
-      if (sc.turnComplete || sc.generationComplete) {
-        if (this.modelGenerating) {
-          this.modelGenerating = false;
-          this.syncMicMute();
         }
       }
 
