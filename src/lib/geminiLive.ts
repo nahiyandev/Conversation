@@ -3,7 +3,7 @@ import { MicrophoneStreamer, PcmAudioPlayer } from './audio';
 import { desktopTools } from './tools';
 import type { ConnectionStatus, ScreenshotResult, ToolLogItem } from '../types';
 
-export const LIVE_MODEL = 'gemini-live-2.5-flash-preview';
+export const LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 
 const SYSTEM_INSTRUCTION = [
   'You are Overwork AI, a helpful real-time voice desktop assistant.',
@@ -55,7 +55,10 @@ export class GeminiLiveClient {
     this.callbacks.onStatusChange('connecting');
 
     try {
-      const ai = new GoogleGenAI({ apiKey: trimmedKey });
+      const ai = new GoogleGenAI({
+        apiKey: trimmedKey,
+        httpOptions: { apiVersion: 'v1alpha' },
+      });
       await window.overwork.setAutomationActive(true);
 
       this.session = await ai.live.connect({
