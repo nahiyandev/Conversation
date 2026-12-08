@@ -27,6 +27,8 @@ export interface ScreenshotResult {
   mimeType: string;
   width: number;
   height: number;
+  imageWidth?: number;
+  imageHeight?: number;
 }
 
 export interface ToolExecResult {

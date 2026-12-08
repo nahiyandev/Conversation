@@ -150,12 +150,18 @@ async function captureScreen(): Promise<{
   mimeType: string;
   width: number;
   height: number;
+  imageWidth: number;
+  imageHeight: number;
 }> {
   const { width, height } = await getScreenDimensions();
+  const maxThumbWidth = 1024;
+  const scale = width > maxThumbWidth ? maxThumbWidth / width : 1;
+  const thumbWidth = Math.max(1, Math.round(width * scale));
+  const thumbHeight = Math.max(1, Math.round(height * scale));
 
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
-    thumbnailSize: { width, height },
+    thumbnailSize: { width: thumbWidth, height: thumbHeight },
   });
 
   if (!sources.length) {
@@ -163,12 +169,14 @@ async function captureScreen(): Promise<{
   }
 
   const primary = sources[0];
-  const jpegBuffer = primary.thumbnail.toJPEG(65);
+  const jpegBuffer = primary.thumbnail.toJPEG(50);
   return {
     base64: jpegBuffer.toString('base64'),
     mimeType: 'image/jpeg',
     width,
     height,
+    imageWidth: thumbWidth,
+    imageHeight: thumbHeight,
   };
 }
 

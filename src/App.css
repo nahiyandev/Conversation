@@ -152,6 +152,33 @@
   background-color: #fee2e2;
 }
 
+.hint-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  background-color: var(--warning-bg);
+  border-bottom: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.hint-action-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid #fcd34d;
+  background-color: #ffffff;
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.hint-action-btn:hover {
+  background-color: #fef3c7;
+}
+
 /* Main Workspace */
 .workspace-grid {
   display: grid;

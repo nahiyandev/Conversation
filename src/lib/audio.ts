@@ -77,8 +77,9 @@ const PLAYBACK_WORKLET_CODE = `
 class PcmPlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 10-second ring buffer at 24kHz
-    this.capacity = 24000 * 10;
+    // 2-second ring buffer at 24kHz; skip ahead if backlog exceeds 1 second
+    this.capacity = 24000 * 2;
+    this.maxBacklog = 24000;
     this.buffer = new Float32Array(this.capacity);
     this.readIndex = 0;
     this.writeIndex = 0;
@@ -101,13 +102,18 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
         const samples = msg.data;
         for (let i = 0; i < samples.length; i++) {
           if (this.available >= this.capacity) {
-            // Drop oldest sample if buffer overflows
             this.readIndex = (this.readIndex + 1) % this.capacity;
             this.available--;
           }
           this.buffer[this.writeIndex] = samples[i];
           this.writeIndex = (this.writeIndex + 1) % this.capacity;
           this.available++;
+        }
+        // If backlog exceeds 1 second, drop oldest audio to stay near realtime
+        if (this.available > this.maxBacklog) {
+          const drop = this.available - this.maxBacklog;
+          this.readIndex = (this.readIndex + drop) % this.capacity;
+          this.available -= drop;
         }
         if (!this.wasPlaying && this.available > 0) {
           this.wasPlaying = true;

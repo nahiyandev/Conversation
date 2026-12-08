@@ -16,14 +16,17 @@ export const LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 const SYSTEM_INSTRUCTION = [
   'You are Overwork AI, a helpful real-time voice desktop assistant.',
   'You can see the screen using take_screenshot and get_screen_size, and control the mouse and keyboard using move_mouse, click, double_click, type_text, press_key, hotkey, and scroll.',
-  'Always call take_screenshot before clicking UI elements if you are unsure of their exact coordinates.',
-  'Screenshot dimensions match screen coordinates 1:1.',
+  'Take a screenshot only when the screen has actually changed or coordinates are unknown; never call take_screenshot before every click, and reuse the last screenshot when nothing changed.',
+  'Screenshot images are scaled to max 1024px wide; always map coordinates to the actual screen dimensions (screenWidth x screenHeight) when calling move_mouse.',
   'Be concise, natural, and confirm actions clearly.',
 ].join(' ');
+
+const READ_ONLY_TOOLS = new Set(['take_screenshot', 'get_screen_size']);
 
 export interface GeminiLiveCallbacks {
   onStatusChange: (status: ConnectionStatus, errorMessage?: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
+  onScreenshotCountChange?: (count: number) => void;
   onUserTranscript: (text: string, isFinal: boolean) => void;
   onModelTranscript: (text: string, isFinal: boolean) => void;
   onToolLog: (entry: ToolLogItem) => void;
@@ -39,19 +42,18 @@ export class GeminiLiveClient {
   private automationHalted = false;
   private micMuted = false;
   private echoGuard = false;
-  private aiSpeaking = false;
+  private modelGenerating = false;
+  private screenshotCount = 0;
 
   constructor(callbacks: GeminiLiveCallbacks) {
     this.callbacks = callbacks;
     this.player = new PcmAudioPlayer((speaking) => {
-      this.aiSpeaking = speaking;
-      this.syncMicMute();
       this.callbacks.onSpeakingChange?.(speaking);
     });
   }
 
   private syncMicMute(): void {
-    this.mic.setMuted(this.micMuted || (this.echoGuard && this.aiSpeaking));
+    this.mic.setMuted(this.micMuted || (this.echoGuard && this.modelGenerating));
   }
 
   isActive(): boolean {
@@ -77,6 +79,9 @@ export class GeminiLiveClient {
 
     await this.stop();
     this.automationHalted = false;
+    this.modelGenerating = false;
+    this.screenshotCount = 0;
+    this.callbacks.onScreenshotCountChange?.(0);
     this.callbacks.onStatusChange('connecting');
 
     try {
@@ -137,7 +142,7 @@ export class GeminiLiveClient {
 
       this.active = true;
       await this.mic.start((base64Pcm) => {
-        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.aiSpeaking)) {
+        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.modelGenerating)) {
           try {
             this.session.sendRealtimeInput({
               audio: {
@@ -170,6 +175,7 @@ export class GeminiLiveClient {
   async stop(): Promise<void> {
     this.active = false;
     this.automationHalted = true;
+    this.modelGenerating = false;
     this.mic.stop();
     this.player.close();
     await window.overwork.setAutomationActive(false);
@@ -223,16 +229,29 @@ export class GeminiLiveClient {
       // 1. Handle interruption and audio playback immediately before React UI updates
       if (sc.interrupted) {
         this.player.interrupt();
+        this.modelGenerating = false;
+        this.syncMicMute();
       }
 
       let fallbackModelText = '';
       if (sc.modelTurn?.parts) {
         for (const part of sc.modelTurn.parts) {
           if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
+            if (!this.modelGenerating) {
+              this.modelGenerating = true;
+              this.syncMicMute();
+            }
             this.player.playBase64Pcm(part.inlineData.data, 24000);
           } else if (part.text && !sc.outputTranscription?.text) {
             fallbackModelText += part.text;
           }
+        }
+      }
+
+      if (sc.turnComplete || sc.generationComplete) {
+        if (this.modelGenerating) {
+          this.modelGenerating = false;
+          this.syncMicMute();
         }
       }
 
@@ -264,99 +283,128 @@ export class GeminiLiveClient {
     }
   }
 
+  private async executeSingleToolCall(
+    call: NonNullable<NonNullable<LiveServerMessage['toolCall']>['functionCalls']>[number]
+  ): Promise<FunctionResponse> {
+    const callId = call.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const name = call.name || 'unknown_tool';
+    const args = (call.args as Record<string, unknown>) || {};
+
+    const logEntry: ToolLogItem = {
+      id: callId,
+      name,
+      args,
+      status: 'running',
+      timestamp: Date.now(),
+    };
+    this.callbacks.onToolLog(logEntry);
+
+    if (!this.active || this.automationHalted) {
+      this.callbacks.onToolLogUpdate(callId, {
+        status: 'stopped',
+        resultSummary: 'Halted by user',
+      });
+      return {
+        id: callId,
+        name,
+        response: { error: 'Automation was halted by the user.' },
+      };
+    }
+
+    const execResult = await window.overwork.executeTool(name, args);
+
+    if (!execResult.ok) {
+      const errText = execResult.error || 'Tool execution failed';
+      this.callbacks.onToolLogUpdate(callId, {
+        status: this.automationHalted ? 'stopped' : 'error',
+        resultSummary: errText,
+      });
+      return {
+        id: callId,
+        name,
+        response: { error: errText },
+      };
+    }
+
+    if (name === 'take_screenshot') {
+      const shot = execResult.result as ScreenshotResult;
+      this.screenshotCount += 1;
+      this.callbacks.onScreenshotCountChange?.(this.screenshotCount);
+      this.callbacks.onToolLogUpdate(callId, {
+        status: 'success',
+        resultSummary: `Captured ${shot.imageWidth ?? shot.width}x${shot.imageHeight ?? shot.height} (screen ${shot.width}x${shot.height})`,
+      });
+
+      if (this.session && this.active) {
+        this.session.sendRealtimeInput({
+          media: {
+            data: shot.base64,
+            mimeType: shot.mimeType,
+          },
+        });
+      }
+
+      return {
+        id: callId,
+        name,
+        response: {
+          status: 'captured',
+          screenWidth: shot.width,
+          screenHeight: shot.height,
+          imageWidth: shot.imageWidth ?? shot.width,
+          imageHeight: shot.imageHeight ?? shot.height,
+        },
+      };
+    }
+
+    this.callbacks.onToolLogUpdate(callId, {
+      status: 'success',
+      resultSummary: JSON.stringify(execResult.result),
+    });
+    return {
+      id: callId,
+      name,
+      response: {
+        status: 'ok',
+        result: execResult.result,
+      },
+    };
+  }
+
   private async handleToolCalls(
     functionCalls: NonNullable<NonNullable<LiveServerMessage['toolCall']>['functionCalls']>
   ): Promise<void> {
-    const batchedResponses: FunctionResponse[] = [];
+    // Run read-only calls (take_screenshot, get_screen_size) in parallel,
+    // while keeping mutating mouse/keyboard actions in strict sequence.
+    const results: FunctionResponse[] = new Array(functionCalls.length);
+    const independentPromises: Promise<void>[] = [];
+    const orderedMutatingIndices: number[] = [];
 
-    for (const call of functionCalls) {
-      const callId = call.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const name = call.name || 'unknown_tool';
-      const args = (call.args as Record<string, unknown>) || {};
-
-      const logEntry: ToolLogItem = {
-        id: callId,
-        name,
-        args,
-        status: 'running',
-        timestamp: Date.now(),
-      };
-      this.callbacks.onToolLog(logEntry);
-
-      if (!this.active || this.automationHalted) {
-        this.callbacks.onToolLogUpdate(callId, {
-          status: 'stopped',
-          resultSummary: 'Halted by user',
-        });
-        batchedResponses.push({
-          id: callId,
-          name,
-          response: { error: 'Automation was halted by the user.' },
-        });
-        continue;
-      }
-
-      const execResult = await window.overwork.executeTool(name, args);
-
-      if (!execResult.ok) {
-        const errText = execResult.error || 'Tool execution failed';
-        this.callbacks.onToolLogUpdate(callId, {
-          status: this.automationHalted ? 'stopped' : 'error',
-          resultSummary: errText,
-        });
-        batchedResponses.push({
-          id: callId,
-          name,
-          response: { error: errText },
-        });
-        continue;
-      }
-
-      if (name === 'take_screenshot') {
-        const shot = execResult.result as ScreenshotResult;
-        this.callbacks.onToolLogUpdate(callId, {
-          status: 'success',
-          resultSummary: `Captured ${shot.width}x${shot.height} screenshot`,
-        });
-
-        if (this.session && this.active) {
-          this.session.sendRealtimeInput({
-            media: {
-              data: shot.base64,
-              mimeType: shot.mimeType,
-            },
-          });
-        }
-
-        batchedResponses.push({
-          id: callId,
-          name,
-          response: {
-            status: 'captured',
-            width: shot.width,
-            height: shot.height,
-          },
-        });
+    functionCalls.forEach((call, index) => {
+      const name = call.name || '';
+      if (READ_ONLY_TOOLS.has(name)) {
+        independentPromises.push(
+          this.executeSingleToolCall(call).then((res) => {
+            results[index] = res;
+          })
+        );
       } else {
-        this.callbacks.onToolLogUpdate(callId, {
-          status: 'success',
-          resultSummary: JSON.stringify(execResult.result),
-        });
-        batchedResponses.push({
-          id: callId,
-          name,
-          response: {
-            status: 'ok',
-            result: execResult.result,
-          },
-        });
+        orderedMutatingIndices.push(index);
       }
-    }
+    });
 
-    if (batchedResponses.length > 0 && this.session && this.active) {
+    const mutatingChain = (async () => {
+      for (const index of orderedMutatingIndices) {
+        results[index] = await this.executeSingleToolCall(functionCalls[index]);
+      }
+    })();
+
+    await Promise.all([...independentPromises, mutatingChain]);
+
+    if (results.length > 0 && this.session && this.active) {
       try {
         this.session.sendToolResponse({
-          functionResponses: batchedResponses,
+          functionResponses: results,
         });
       } catch {
         // Ignore send errors if session closed

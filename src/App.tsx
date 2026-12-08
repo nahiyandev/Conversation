@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   KeyRound,
@@ -21,12 +21,91 @@ const STATUS_LABELS: Record<ConnectionStatus, string> = {
   error: 'Error',
 };
 
+const MAX_TRANSCRIPT_ITEMS = 100;
+const MAX_TOOL_LOG_ITEMS = 50;
+
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+const TranscriptRow = React.memo(function TranscriptRow({ item }: { item: TranscriptItem }) {
+  return (
+    <div className={`transcript-item ${item.role}`}>
+      <span className="transcript-meta">
+        {item.role === 'user' ? 'You' : 'Overwork AI'} · {formatTime(item.timestamp)}
+      </span>
+      <div className="transcript-bubble">{item.text}</div>
+    </div>
+  );
+});
+
+const ToolLogRow = React.memo(function ToolLogRow({ log }: { log: ToolLogItem }) {
+  return (
+    <div className="tool-card">
+      <div className="tool-card-top">
+        <span className="tool-name">{log.name}</span>
+        <span className={`tool-badge ${log.status}`}>{log.status}</span>
+      </div>
+      {Object.keys(log.args).length > 0 && (
+        <div className="tool-args">{JSON.stringify(log.args)}</div>
+      )}
+      {log.resultSummary && <div className="tool-result">{log.resultSummary}</div>}
+    </div>
+  );
+});
+
+function useThrottledBottomScroll(
+  containerRef: React.RefObject<HTMLDivElement | null>,
+  dep: unknown
+) {
+  const lastScrollRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+  const atBottomRef = useRef(true);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [containerRef]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !atBottomRef.current) return;
+
+    const now = Date.now();
+    const elapsed = now - lastScrollRef.current;
+    const scrollToBottom = () => {
+      lastScrollRef.current = Date.now();
+      el.scrollTop = el.scrollHeight;
+    };
+
+    if (elapsed >= 300) {
+      scrollToBottom();
+    } else if (timerRef.current === null) {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (atBottomRef.current) {
+          scrollToBottom();
+        }
+      }, 300 - elapsed);
+    }
+  }, [containerRef, dep]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 }
 
 export default function App() {
@@ -41,14 +120,15 @@ export default function App() {
   const [micMuted, setMicMuted] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
   const [echoGuard, setEchoGuard] = useState(true);
+  const [screenshotCount, setScreenshotCount] = useState(0);
 
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [toolLogs, setToolLogs] = useState<ToolLogItem[]>([]);
   const [textInput, setTextInput] = useState('');
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-  const toolEndRef = useRef<HTMLDivElement | null>(null);
+  const transcriptListRef = useRef<HTMLDivElement | null>(null);
+  const toolListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     window.overwork
@@ -72,43 +152,41 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [transcript]);
+  useThrottledBottomScroll(transcriptListRef, transcript);
+  useThrottledBottomScroll(toolListRef, toolLogs);
 
-  useEffect(() => {
-    toolEndRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [toolLogs]);
+  const appendTranscriptChunk = useCallback(
+    (role: 'user' | 'model', chunk: string, isFinal: boolean) => {
+      setTranscript((prev) => {
+        const last = prev[prev.length - 1];
 
-  const appendTranscriptChunk = (role: 'user' | 'model', chunk: string, isFinal: boolean) => {
-    setTranscript((prev) => {
-      const next = [...prev];
-      const last = next[next.length - 1];
+        if (last && last.role === role && !last.final) {
+          const next = prev.slice();
+          next[next.length - 1] = {
+            ...last,
+            text: chunk ? `${last.text}${chunk}` : last.text,
+            final: isFinal,
+          };
+          return next;
+        }
 
-      if (last && last.role === role && !last.final) {
-        const updatedText = chunk ? `${last.text}${chunk}` : last.text;
-        next[next.length - 1] = {
-          ...last,
-          text: updatedText,
+        if (!chunk.trim()) {
+          return prev;
+        }
+
+        const nextItem: TranscriptItem = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role,
+          text: chunk,
+          timestamp: Date.now(),
           final: isFinal,
         };
-        return next;
-      }
-
-      if (!chunk.trim()) {
-        return prev;
-      }
-
-      next.push({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        role,
-        text: chunk,
-        timestamp: Date.now(),
-        final: isFinal,
+        const next = [...prev, nextItem];
+        return next.length > MAX_TRANSCRIPT_ITEMS ? next.slice(-MAX_TRANSCRIPT_ITEMS) : next;
       });
-      return next;
-    });
-  };
+    },
+    []
+  );
 
   const ensureClient = (): GeminiLiveClient => {
     if (!clientRef.current) {
@@ -127,6 +205,9 @@ export default function App() {
         onSpeakingChange: (speaking) => {
           setAiSpeaking(speaking);
         },
+        onScreenshotCountChange: (count) => {
+          setScreenshotCount(count);
+        },
         onUserTranscript: (text, isFinal) => {
           appendTranscriptChunk('user', text, isFinal);
         },
@@ -134,7 +215,10 @@ export default function App() {
           appendTranscriptChunk('model', text, isFinal);
         },
         onToolLog: (entry) => {
-          setToolLogs((prev) => [...prev, entry]);
+          setToolLogs((prev) => {
+            const next = [...prev, entry];
+            return next.length > MAX_TOOL_LOG_ITEMS ? next.slice(-MAX_TOOL_LOG_ITEMS) : next;
+          });
         },
         onToolLogUpdate: (id, patch) => {
           setToolLogs((prev) =>
@@ -177,6 +261,16 @@ export default function App() {
     const nextMuted = !micMuted;
     setMicMuted(nextMuted);
     clientRef.current?.setMicMuted(nextMuted);
+  };
+
+  const handleRestartSession = async () => {
+    if (!apiKey.trim()) return;
+    await clientRef.current?.stop();
+    setMicMuted(false);
+    setScreenshotCount(0);
+    const client = ensureClient();
+    client.setEchoGuard(echoGuard);
+    await client.start(apiKey);
   };
 
   const handleToggleEchoGuard = () => {
@@ -274,6 +368,24 @@ export default function App() {
         </div>
       )}
 
+      {status === 'live' && screenshotCount > 10 && (
+        <div className="hint-banner" role="status">
+          <div className="error-banner-left">
+            <AlertCircle size={16} />
+            <span>
+              {screenshotCount} screenshots captured in this session. Restart the session to clear context and keep responses fast.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="hint-action-btn"
+            onClick={() => void handleRestartSession()}
+          >
+            Restart Session
+          </button>
+        </div>
+      )}
+
       <main className="workspace-grid">
         <section className="panel" aria-label="Live Transcript">
           <div className="panel-header">
@@ -292,7 +404,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="transcript-list">
+          <div className="transcript-list" ref={transcriptListRef}>
             {transcript.length === 0 ? (
               <div className="empty-state">
                 <h3>Ready for voice conversation</h3>
@@ -303,17 +415,8 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              transcript.map((item) => (
-                <div key={item.id} className={`transcript-item ${item.role}`}>
-                  <span className="transcript-meta">
-                    {item.role === 'user' ? 'You' : 'Overwork AI'} ·{' '}
-                    {formatTime(item.timestamp)}
-                  </span>
-                  <div className="transcript-bubble">{item.text}</div>
-                </div>
-              ))
+              transcript.map((item) => <TranscriptRow key={item.id} item={item} />)
             )}
-            <div ref={transcriptEndRef} />
           </div>
 
           <form className="text-input-bar" onSubmit={handleSendText}>
@@ -340,6 +443,9 @@ export default function App() {
               <Terminal size={15} />
               <span>Tool Activity</span>
               <span className="panel-count">{toolLogs.length}</span>
+              {screenshotCount > 0 && (
+                <span className="panel-count">Screenshots: {screenshotCount}</span>
+              )}
             </h2>
             {toolLogs.length > 0 && (
               <button
@@ -352,7 +458,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="tool-list">
+          <div className="tool-list" ref={toolListRef}>
             {toolLogs.length === 0 ? (
               <div className="empty-state">
                 <h3>No tool calls yet</h3>
@@ -362,22 +468,8 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              toolLogs.map((log) => (
-                <div key={log.id} className="tool-card">
-                  <div className="tool-card-top">
-                    <span className="tool-name">{log.name}</span>
-                    <span className={`tool-badge ${log.status}`}>{log.status}</span>
-                  </div>
-                  {Object.keys(log.args).length > 0 && (
-                    <div className="tool-args">{JSON.stringify(log.args)}</div>
-                  )}
-                  {log.resultSummary && (
-                    <div className="tool-result">{log.resultSummary}</div>
-                  )}
-                </div>
-              ))
+              toolLogs.map((log) => <ToolLogRow key={log.id} log={log} />)
             )}
-            <div ref={toolEndRef} />
           </div>
         </section>
       </main>
