@@ -45,16 +45,22 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-function base64ToInt16Array(base64: string): Int16Array {
+function base64ToFloat32(base64: string): Float32Array<ArrayBuffer> {
   const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new Int16Array(bytes.buffer);
+  const int16 = new Int16Array(bytes.buffer, 0, Math.floor(len / 2));
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) {
+    float32[i] = int16[i] / 32768;
+  }
+  return float32;
 }
 
-const WORKLET_CODE = `
+const CAPTURE_WORKLET_CODE = `
 class PcmCaptureProcessor extends AudioWorkletProcessor {
   process(inputs) {
     const input = inputs[0];
@@ -65,6 +71,84 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   }
 }
 registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
+`;
+
+const PLAYBACK_WORKLET_CODE = `
+class PcmPlaybackProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    // 10-second ring buffer at 24kHz
+    this.capacity = 24000 * 10;
+    this.buffer = new Float32Array(this.capacity);
+    this.readIndex = 0;
+    this.writeIndex = 0;
+    this.available = 0;
+    this.wasPlaying = false;
+
+    this.port.onmessage = (event) => {
+      const msg = event.data;
+      if (msg && msg.type === 'clear') {
+        this.readIndex = 0;
+        this.writeIndex = 0;
+        this.available = 0;
+        if (this.wasPlaying) {
+          this.wasPlaying = false;
+          this.port.postMessage({ type: 'state', playing: false });
+        }
+        return;
+      }
+      if (msg && msg.type === 'samples' && msg.data) {
+        const samples = msg.data;
+        for (let i = 0; i < samples.length; i++) {
+          if (this.available >= this.capacity) {
+            // Drop oldest sample if buffer overflows
+            this.readIndex = (this.readIndex + 1) % this.capacity;
+            this.available--;
+          }
+          this.buffer[this.writeIndex] = samples[i];
+          this.writeIndex = (this.writeIndex + 1) % this.capacity;
+          this.available++;
+        }
+        if (!this.wasPlaying && this.available > 0) {
+          this.wasPlaying = true;
+          this.port.postMessage({ type: 'state', playing: true });
+        }
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const output = outputs[0];
+    if (!output || !output[0]) return true;
+    const channel = output[0];
+
+    if (this.available === 0) {
+      channel.fill(0);
+      if (this.wasPlaying) {
+        this.wasPlaying = false;
+        this.port.postMessage({ type: 'state', playing: false });
+      }
+      return true;
+    }
+
+    const toRead = Math.min(channel.length, this.available);
+    for (let i = 0; i < toRead; i++) {
+      channel[i] = this.buffer[this.readIndex];
+      this.readIndex = (this.readIndex + 1) % this.capacity;
+    }
+    if (toRead < channel.length) {
+      channel.fill(0, toRead);
+    }
+    this.available -= toRead;
+
+    if (this.available === 0 && this.wasPlaying) {
+      this.wasPlaying = false;
+      this.port.postMessage({ type: 'state', playing: false });
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-playback-processor', PcmPlaybackProcessor);
 `;
 
 export class MicrophoneStreamer {
@@ -90,6 +174,9 @@ export class MicrophoneStreamer {
     });
 
     this.audioCtx = new AudioContext({ sampleRate: 16000 });
+    if (this.audioCtx.state === 'suspended') {
+      await this.audioCtx.resume();
+    }
     this.source = this.audioCtx.createMediaStreamSource(this.stream);
     const inputRate = this.audioCtx.sampleRate;
 
@@ -101,7 +188,7 @@ export class MicrophoneStreamer {
     };
 
     try {
-      const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+      const blob = new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
       const url = URL.createObjectURL(blob);
       await this.audioCtx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
@@ -111,6 +198,7 @@ export class MicrophoneStreamer {
       const targetChunk = 1024;
       let pending = new Float32Array(targetChunk);
       let pendingLen = 0;
+
       this.workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
         const chunk = event.data;
         let offset = 0;
@@ -133,10 +221,9 @@ export class MicrophoneStreamer {
       this.workletNode.connect(silentGain);
       silentGain.connect(this.audioCtx.destination);
     } catch {
-      // Fallback to ScriptProcessorNode if AudioWorklet fails
       const silentGain = this.audioCtx.createGain();
       silentGain.gain.value = 0;
-      this.scriptNode = this.audioCtx.createScriptProcessor(2048, 1, 1);
+      this.scriptNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
       this.scriptNode.onaudioprocess = (e) => {
         emitChunk(e.inputBuffer.getChannelData(0));
       };
@@ -176,45 +263,85 @@ export class MicrophoneStreamer {
 
 export class PcmAudioPlayer {
   private audioCtx: AudioContext | null = null;
+  private workletNode: AudioWorkletNode | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
+  private playing = false;
+  private onPlayingChange?: (playing: boolean) => void;
 
-  private ensureContext(): AudioContext {
+  constructor(onPlayingChange?: (playing: boolean) => void) {
+    this.onPlayingChange = onPlayingChange;
+  }
+
+  isPlaying(): boolean {
+    return this.playing;
+  }
+
+  private setPlaying(next: boolean): void {
+    if (this.playing !== next) {
+      this.playing = next;
+      this.onPlayingChange?.(next);
+    }
+  }
+
+  async warmUp(): Promise<void> {
     if (!this.audioCtx || this.audioCtx.state === 'closed') {
       this.audioCtx = new AudioContext({ sampleRate: 24000 });
       this.nextStartTime = 0;
     }
     if (this.audioCtx.state === 'suspended') {
-      void this.audioCtx.resume();
+      await this.audioCtx.resume();
     }
-    return this.audioCtx;
-  }
 
-  async warmUp(): Promise<void> {
-    const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
+    if (!this.workletNode) {
+      try {
+        const blob = new Blob([PLAYBACK_WORKLET_CODE], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        await this.audioCtx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+
+        this.workletNode = new AudioWorkletNode(this.audioCtx, 'pcm-playback-processor');
+        this.workletNode.port.onmessage = (event: MessageEvent<{ type: string; playing?: boolean }>) => {
+          if (event.data?.type === 'state') {
+            this.setPlaying(Boolean(event.data.playing));
+          }
+        };
+        this.workletNode.connect(this.audioCtx.destination);
+      } catch {
+        this.workletNode = null;
+      }
     }
   }
 
   playBase64Pcm(base64: string, sampleRate = 24000): void {
-    const ctx = this.ensureContext();
-    const int16 = base64ToInt16Array(base64);
-    if (int16.length === 0) return;
+    const float32 = base64ToFloat32(base64);
+    if (float32.length === 0) return;
 
-    const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768;
+    if (this.workletNode && this.audioCtx && this.audioCtx.state !== 'closed') {
+      if (this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume();
+      }
+      this.workletNode.port.postMessage({ type: 'samples', data: float32 }, [float32.buffer]);
+      return;
     }
 
-    const buffer = ctx.createBuffer(1, float32.length, sampleRate);
+    // Fallback path if AudioWorklet is unavailable
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      this.audioCtx = new AudioContext({ sampleRate });
+      this.nextStartTime = 0;
+    }
+    if (this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume();
+    }
+
+    const buffer = this.audioCtx.createBuffer(1, float32.length, sampleRate);
     buffer.copyToChannel(float32, 0);
 
-    const source = ctx.createBufferSource();
+    const source = this.audioCtx.createBufferSource();
     source.buffer = buffer;
-    source.connect(ctx.destination);
+    source.connect(this.audioCtx.destination);
 
-    const now = ctx.currentTime;
+    const now = this.audioCtx.currentTime;
     if (this.nextStartTime < now) {
       this.nextStartTime = this.activeSources.size === 0 ? now + 0.015 : now;
     }
@@ -223,12 +350,19 @@ export class PcmAudioPlayer {
     this.nextStartTime += buffer.duration;
 
     this.activeSources.add(source);
+    this.setPlaying(true);
     source.onended = () => {
       this.activeSources.delete(source);
+      if (this.activeSources.size === 0) {
+        this.setPlaying(false);
+      }
     };
   }
 
   interrupt(): void {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'clear' });
+    }
     for (const source of this.activeSources) {
       try {
         source.stop();
@@ -238,10 +372,15 @@ export class PcmAudioPlayer {
     }
     this.activeSources.clear();
     this.nextStartTime = 0;
+    this.setPlaying(false);
   }
 
   close(): void {
     this.interrupt();
+    if (this.workletNode) {
+      this.workletNode.disconnect();
+      this.workletNode = null;
+    }
     if (this.audioCtx) {
       void this.audioCtx.close();
       this.audioCtx = null;

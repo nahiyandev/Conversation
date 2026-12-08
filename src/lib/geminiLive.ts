@@ -15,6 +15,7 @@ const SYSTEM_INSTRUCTION = [
 
 export interface GeminiLiveCallbacks {
   onStatusChange: (status: ConnectionStatus, errorMessage?: string) => void;
+  onSpeakingChange?: (speaking: boolean) => void;
   onUserTranscript: (text: string, isFinal: boolean) => void;
   onModelTranscript: (text: string, isFinal: boolean) => void;
   onToolLog: (entry: ToolLogItem) => void;
@@ -24,14 +25,25 @@ export interface GeminiLiveCallbacks {
 export class GeminiLiveClient {
   private session: Session | null = null;
   private mic = new MicrophoneStreamer();
-  private player = new PcmAudioPlayer();
+  private player: PcmAudioPlayer;
   private callbacks: GeminiLiveCallbacks;
   private active = false;
   private automationHalted = false;
   private micMuted = false;
+  private echoGuard = false;
+  private aiSpeaking = false;
 
   constructor(callbacks: GeminiLiveCallbacks) {
     this.callbacks = callbacks;
+    this.player = new PcmAudioPlayer((speaking) => {
+      this.aiSpeaking = speaking;
+      this.syncMicMute();
+      this.callbacks.onSpeakingChange?.(speaking);
+    });
+  }
+
+  private syncMicMute(): void {
+    this.mic.setMuted(this.micMuted || (this.echoGuard && this.aiSpeaking));
   }
 
   isActive(): boolean {
@@ -40,7 +52,12 @@ export class GeminiLiveClient {
 
   setMicMuted(muted: boolean): void {
     this.micMuted = muted;
-    this.mic.setMuted(muted);
+    this.syncMicMute();
+  }
+
+  setEchoGuard(enabled: boolean): void {
+    this.echoGuard = enabled;
+    this.syncMicMute();
   }
 
   async start(apiKey: string): Promise<void> {
@@ -110,7 +127,7 @@ export class GeminiLiveClient {
 
       this.active = true;
       await this.mic.start((base64Pcm) => {
-        if (this.session && this.active && !this.micMuted) {
+        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.aiSpeaking)) {
           try {
             this.session.sendRealtimeInput({
               audio: {

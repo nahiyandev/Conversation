@@ -39,6 +39,8 @@ export default function App() {
   const [status, setStatus] = useState<ConnectionStatus>('offline');
   const [errorBanner, setErrorBanner] = useState<string>('');
   const [micMuted, setMicMuted] = useState(false);
+  const [aiSpeaking, setAiSpeaking] = useState(false);
+  const [echoGuard, setEchoGuard] = useState(true);
 
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [toolLogs, setToolLogs] = useState<ToolLogItem[]>([]);
@@ -113,11 +115,17 @@ export default function App() {
       clientRef.current = new GeminiLiveClient({
         onStatusChange: (nextStatus, errMsg) => {
           setStatus(nextStatus);
+          if (nextStatus !== 'live') {
+            setAiSpeaking(false);
+          }
           if (nextStatus === 'error' && errMsg) {
             setErrorBanner(errMsg);
           } else if (nextStatus === 'live' || nextStatus === 'connecting') {
             setErrorBanner('');
           }
+        },
+        onSpeakingChange: (speaking) => {
+          setAiSpeaking(speaking);
         },
         onUserTranscript: (text, isFinal) => {
           appendTranscriptChunk('user', text, isFinal);
@@ -154,6 +162,7 @@ export default function App() {
     setMicMuted(false);
     setErrorBanner('');
     const client = ensureClient();
+    client.setEchoGuard(echoGuard);
     await client.start(apiKey);
   };
 
@@ -168,6 +177,12 @@ export default function App() {
     const nextMuted = !micMuted;
     setMicMuted(nextMuted);
     clientRef.current?.setMicMuted(nextMuted);
+  };
+
+  const handleToggleEchoGuard = () => {
+    const next = !echoGuard;
+    setEchoGuard(next);
+    clientRef.current?.setEchoGuard(next);
   };
 
   const handleSaveKey = async (e: React.FormEvent) => {
@@ -212,6 +227,13 @@ export default function App() {
         </div>
 
         <div className="header-controls">
+          {status === 'live' && (
+            <div className={`status-pill ${aiSpeaking ? 'connecting' : 'live'}`}>
+              <span className="status-dot" />
+              <span>{aiSpeaking ? 'AI Speaking' : 'Listening'}</span>
+            </div>
+          )}
+
           <div className={`status-pill ${status}`}>
             <span className="status-dot" />
             <span>{STATUS_LABELS[status]}</span>
@@ -371,6 +393,15 @@ export default function App() {
             <span>{micMuted ? 'Mic Muted' : 'Mute Mic'}</span>
           </button>
         )}
+
+        <button
+          type="button"
+          className={`mute-btn ${echoGuard ? '' : 'muted'}`}
+          onClick={handleToggleEchoGuard}
+          title="Automatically mute mic while AI is speaking to prevent speaker echo"
+        >
+          <span>{echoGuard ? 'Echo Guard: On' : 'Echo Guard: Off'}</span>
+        </button>
 
         <button
           type="button"
