@@ -71,11 +71,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [transcript]);
 
   useEffect(() => {
-    toolEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    toolEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [toolLogs]);
 
   const appendTranscriptChunk = (role: 'user' | 'model', chunk: string, isFinal: boolean) => {

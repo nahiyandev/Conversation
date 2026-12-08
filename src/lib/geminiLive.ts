@@ -55,6 +55,7 @@ export class GeminiLiveClient {
     this.callbacks.onStatusChange('connecting');
 
     try {
+      await this.player.warmUp();
       const ai = new GoogleGenAI({
         apiKey: trimmedKey,
         httpOptions: { apiVersion: 'v1alpha' },
@@ -69,6 +70,15 @@ export class GeminiLiveClient {
           tools: desktopTools,
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          thinkingConfig: {
+            thinkingBudget: 0,
+          },
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              silenceDurationMs: 400,
+              prefixPaddingMs: 100,
+            },
+          },
         },
         callbacks: {
           onopen: () => {

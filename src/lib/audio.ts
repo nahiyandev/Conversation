@@ -107,16 +107,23 @@ export class MicrophoneStreamer {
       URL.revokeObjectURL(url);
 
       this.workletNode = new AudioWorkletNode(this.audioCtx, 'pcm-capture-processor');
-      // Buffer ~2048 samples (~128ms at 16kHz) before sending to reduce WebSocket message overhead
-      let pending: number[] = [];
+      // Buffer 1024 samples (~64ms at 16kHz) for low-latency streaming
+      const targetChunk = 1024;
+      let pending = new Float32Array(targetChunk);
+      let pendingLen = 0;
       this.workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
         const chunk = event.data;
-        for (let i = 0; i < chunk.length; i++) {
-          pending.push(chunk[i]);
-        }
-        if (pending.length >= 2048) {
-          emitChunk(new Float32Array(pending));
-          pending = [];
+        let offset = 0;
+        while (offset < chunk.length) {
+          const take = Math.min(targetChunk - pendingLen, chunk.length - offset);
+          pending.set(chunk.subarray(offset, offset + take), pendingLen);
+          pendingLen += take;
+          offset += take;
+          if (pendingLen === targetChunk) {
+            emitChunk(pending);
+            pending = new Float32Array(targetChunk);
+            pendingLen = 0;
+          }
         }
       };
 
@@ -183,6 +190,13 @@ export class PcmAudioPlayer {
     return this.audioCtx;
   }
 
+  async warmUp(): Promise<void> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+  }
+
   playBase64Pcm(base64: string, sampleRate = 24000): void {
     const ctx = this.ensureContext();
     const int16 = base64ToInt16Array(base64);
@@ -202,7 +216,7 @@ export class PcmAudioPlayer {
 
     const now = ctx.currentTime;
     if (this.nextStartTime < now) {
-      this.nextStartTime = now + 0.02;
+      this.nextStartTime = this.activeSources.size === 0 ? now + 0.015 : now;
     }
 
     source.start(this.nextStartTime);
