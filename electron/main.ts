@@ -1,0 +1,372 @@
+import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron';
+import path from 'path';
+import Store from 'electron-store';
+import {
+  Button,
+  Key,
+  Point,
+  keyboard,
+  mouse,
+  screen as nutScreen,
+} from '@nut-tree-fork/nut-js';
+
+interface ConfigSchema {
+  geminiApiKey: string;
+}
+
+const store = new Store<ConfigSchema>({
+  name: 'overwork-config',
+  defaults: {
+    geminiApiKey: '',
+  },
+});
+
+// Configure nut.js for responsive, reliable automation
+mouse.config.autoDelayMs = 25;
+mouse.config.mouseSpeed = 1600;
+keyboard.config.autoDelayMs = 10;
+
+let mainWindow: BrowserWindow | null = null;
+let automationActive = false;
+let automationAborted = false;
+
+const KEY_ALIASES: Record<string, Key> = {
+  ctrl: Key.LeftControl,
+  control: Key.LeftControl,
+  leftctrl: Key.LeftControl,
+  rightctrl: Key.RightControl,
+  alt: Key.LeftAlt,
+  option: Key.LeftAlt,
+  leftalt: Key.LeftAlt,
+  rightalt: Key.RightAlt,
+  shift: Key.LeftShift,
+  leftshift: Key.LeftShift,
+  rightshift: Key.RightShift,
+  win: Key.LeftWin,
+  windows: Key.LeftWin,
+  super: Key.LeftSuper,
+  cmd: Key.LeftCmd,
+  command: Key.LeftCmd,
+  meta: Key.LeftMeta,
+  enter: Key.Enter,
+  return: Key.Return,
+  esc: Key.Escape,
+  escape: Key.Escape,
+  space: Key.Space,
+  spacebar: Key.Space,
+  ' ': Key.Space,
+  tab: Key.Tab,
+  backspace: Key.Backspace,
+  delete: Key.Delete,
+  del: Key.Delete,
+  insert: Key.Insert,
+  home: Key.Home,
+  end: Key.End,
+  pageup: Key.PageUp,
+  pagedown: Key.PageDown,
+  up: Key.Up,
+  arrowup: Key.Up,
+  down: Key.Down,
+  arrowdown: Key.Down,
+  left: Key.Left,
+  arrowleft: Key.Left,
+  right: Key.Right,
+  arrowright: Key.Right,
+  capslock: Key.CapsLock,
+  printscreen: Key.Print,
+  print: Key.Print,
+  pause: Key.Pause,
+  minus: Key.Minus,
+  '-': Key.Minus,
+  equal: Key.Equal,
+  '=': Key.Equal,
+  comma: Key.Comma,
+  ',': Key.Comma,
+  period: Key.Period,
+  '.': Key.Period,
+  slash: Key.Slash,
+  '/': Key.Slash,
+  backslash: Key.Backslash,
+  '\\': Key.Backslash,
+  semicolon: Key.Semicolon,
+  ';': Key.Semicolon,
+  quote: Key.Quote,
+  "'": Key.Quote,
+  grave: Key.Grave,
+  '`': Key.Grave,
+  leftbracket: Key.LeftBracket,
+  '[': Key.LeftBracket,
+  rightbracket: Key.RightBracket,
+  ']': Key.RightBracket,
+};
+
+function resolveKey(raw: string): Key {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized in KEY_ALIASES) {
+    return KEY_ALIASES[normalized];
+  }
+  if (/^[a-z]$/.test(normalized)) {
+    const upper = normalized.toUpperCase() as keyof typeof Key;
+    if (Key[upper] !== undefined) return Key[upper];
+  }
+  if (/^[0-9]$/.test(normalized)) {
+    const numKey = `Num${normalized}` as keyof typeof Key;
+    if (Key[numKey] !== undefined) return Key[numKey];
+  }
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(normalized)) {
+    const fKey = normalized.toUpperCase() as keyof typeof Key;
+    if (Key[fKey] !== undefined) return Key[fKey];
+  }
+  // Exact enum key fallback (case-insensitive)
+  for (const k of Object.keys(Key)) {
+    if (isNaN(Number(k)) && k.toLowerCase() === normalized) {
+      return Key[k as keyof typeof Key];
+    }
+  }
+  throw new Error(`Unsupported key name: "${raw}"`);
+}
+
+function resolveButton(raw?: unknown): Button {
+  const btn = typeof raw === 'string' ? raw.trim().toLowerCase() : 'left';
+  if (btn === 'right') return Button.RIGHT;
+  if (btn === 'middle') return Button.MIDDLE;
+  return Button.LEFT;
+}
+
+async function captureScreen(): Promise<{
+  base64: string;
+  mimeType: string;
+  width: number;
+  height: number;
+}> {
+  const width = await nutScreen.width();
+  const height = await nutScreen.height();
+
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width, height },
+  });
+
+  if (!sources.length) {
+    throw new Error('No screen source available for capture');
+  }
+
+  const primary = sources[0];
+  const jpegBuffer = primary.thumbnail.toJPEG(75);
+  return {
+    base64: jpegBuffer.toString('base64'),
+    mimeType: 'image/jpeg',
+    width,
+    height,
+  };
+}
+
+async function executeAutomationTool(
+  name: string,
+  args: Record<string, unknown>
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  if (!automationActive || automationAborted) {
+    return {
+      ok: false,
+      error: 'Automation halted: no active live session.',
+    };
+  }
+
+  try {
+    switch (name) {
+      case 'get_screen_size': {
+        const width = await nutScreen.width();
+        const height = await nutScreen.height();
+        return { ok: true, result: { width, height } };
+      }
+
+      case 'take_screenshot': {
+        const shot = await captureScreen();
+        return { ok: true, result: shot };
+      }
+
+      case 'move_mouse': {
+        const x = Number(args.x);
+        const y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          return { ok: false, error: 'Invalid coordinates for move_mouse' };
+        }
+        const width = await nutScreen.width();
+        const height = await nutScreen.height();
+        const clampedX = Math.max(0, Math.min(Math.round(x), width - 1));
+        const clampedY = Math.max(0, Math.min(Math.round(y), height - 1));
+        await mouse.setPosition(new Point(clampedX, clampedY));
+        return { ok: true, result: { x: clampedX, y: clampedY } };
+      }
+
+      case 'click': {
+        const button = resolveButton(args.button);
+        await mouse.click(button);
+        return { ok: true, result: { button: Button[button].toLowerCase() } };
+      }
+
+      case 'double_click': {
+        const button = resolveButton(args.button);
+        await mouse.doubleClick(button);
+        return { ok: true, result: { button: Button[button].toLowerCase() } };
+      }
+
+      case 'type_text': {
+        const text = typeof args.text === 'string' ? args.text : '';
+        if (!text) {
+          return { ok: false, error: 'type_text requires non-empty text' };
+        }
+        // Type in small chunks so Stop can interrupt long typing promptly
+        const chunkSize = 20;
+        for (let i = 0; i < text.length; i += chunkSize) {
+          if (!automationActive || automationAborted) {
+            return { ok: false, error: 'Automation halted during typing.' };
+          }
+          await keyboard.type(text.slice(i, i + chunkSize));
+        }
+        return { ok: true, result: { typedLength: text.length } };
+      }
+
+      case 'press_key': {
+        const rawKey = typeof args.key === 'string' ? args.key : '';
+        if (!rawKey) {
+          return { ok: false, error: 'press_key requires a key name' };
+        }
+        const key = resolveKey(rawKey);
+        await keyboard.pressKey(key);
+        await keyboard.releaseKey(key);
+        return { ok: true, result: { key: rawKey } };
+      }
+
+      case 'hotkey': {
+        const rawKeys = Array.isArray(args.keys) ? args.keys : [];
+        if (!rawKeys.length) {
+          return { ok: false, error: 'hotkey requires a non-empty array of keys' };
+        }
+        const resolved = rawKeys.map((k) => resolveKey(String(k)));
+        await keyboard.pressKey(...resolved);
+        await keyboard.releaseKey(...resolved.slice().reverse());
+        return { ok: true, result: { keys: rawKeys } };
+      }
+
+      case 'scroll': {
+        const direction =
+          typeof args.direction === 'string' ? args.direction.trim().toLowerCase() : 'down';
+        const amount = Math.max(1, Math.min(2000, Math.round(Number(args.amount) || 300)));
+        if (direction === 'up') {
+          await mouse.scrollUp(amount);
+        } else if (direction === 'down') {
+          await mouse.scrollDown(amount);
+        } else if (direction === 'left') {
+          await mouse.scrollLeft(amount);
+        } else if (direction === 'right') {
+          await mouse.scrollRight(amount);
+        } else {
+          return { ok: false, error: `Unsupported scroll direction: "${direction}"` };
+        }
+        return { ok: true, result: { direction, amount } };
+      }
+
+      default:
+        return { ok: false, error: `Unknown tool: "${name}"` };
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: message };
+  }
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1020,
+    height: 760,
+    minWidth: 820,
+    minHeight: 620,
+    title: 'Overwork AI',
+    autoHideMenuBar: true,
+    backgroundColor: '#f8f9fa',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  if (!app.isPackaged) {
+    mainWindow.loadURL('http://localhost:5173');
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    automationActive = false;
+    automationAborted = true;
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(() => {
+  // Allow microphone access for Gemini Live voice input
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    if (permission === 'media' || permission === 'mediaKeySystem') {
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
+  ipcMain.handle('settings:get-api-key', () => {
+    return store.get('geminiApiKey', '');
+  });
+
+  ipcMain.handle('settings:set-api-key', (_event, key: string) => {
+    store.set('geminiApiKey', typeof key === 'string' ? key.trim() : '');
+  });
+
+  ipcMain.handle('settings:clear-api-key', () => {
+    store.delete('geminiApiKey');
+  });
+
+  ipcMain.handle('desktop:get-screen-size', async () => {
+    const width = await nutScreen.width();
+    const height = await nutScreen.height();
+    return { width, height };
+  });
+
+  ipcMain.handle('desktop:take-screenshot', async () => {
+    return captureScreen();
+  });
+
+  ipcMain.handle('automation:set-active', (_event, active: boolean) => {
+    automationActive = Boolean(active);
+    if (automationActive) {
+      automationAborted = false;
+    }
+  });
+
+  ipcMain.handle('automation:stop', () => {
+    automationActive = false;
+    automationAborted = true;
+  });
+
+  ipcMain.handle(
+    'automation:execute-tool',
+    async (_event, name: string, args: Record<string, unknown>) => {
+      return executeAutomationTool(name, args ?? {});
+    }
+  );
+
+  createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
