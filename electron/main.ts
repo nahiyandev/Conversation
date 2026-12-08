@@ -133,14 +133,25 @@ function resolveButton(raw?: unknown): Button {
   return Button.LEFT;
 }
 
+let cachedScreenSize: { width: number; height: number } | null = null;
+
+async function getScreenDimensions(): Promise<{ width: number; height: number }> {
+  if (!cachedScreenSize) {
+    cachedScreenSize = {
+      width: await nutScreen.width(),
+      height: await nutScreen.height(),
+    };
+  }
+  return cachedScreenSize;
+}
+
 async function captureScreen(): Promise<{
   base64: string;
   mimeType: string;
   width: number;
   height: number;
 }> {
-  const width = await nutScreen.width();
-  const height = await nutScreen.height();
+  const { width, height } = await getScreenDimensions();
 
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
@@ -152,7 +163,7 @@ async function captureScreen(): Promise<{
   }
 
   const primary = sources[0];
-  const jpegBuffer = primary.thumbnail.toJPEG(75);
+  const jpegBuffer = primary.thumbnail.toJPEG(65);
   return {
     base64: jpegBuffer.toString('base64'),
     mimeType: 'image/jpeg',
@@ -175,9 +186,7 @@ async function executeAutomationTool(
   try {
     switch (name) {
       case 'get_screen_size': {
-        const width = await nutScreen.width();
-        const height = await nutScreen.height();
-        return { ok: true, result: { width, height } };
+        return { ok: true, result: await getScreenDimensions() };
       }
 
       case 'take_screenshot': {

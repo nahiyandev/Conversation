@@ -1,4 +1,12 @@
-import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
+import {
+  EndSensitivity,
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  type FunctionResponse,
+  type LiveServerMessage,
+  type Session,
+} from '@google/genai';
 import { MicrophoneStreamer, PcmAudioPlayer } from './audio';
 import { desktopTools } from './tools';
 import type { ConnectionStatus, ScreenshotResult, ToolLogItem } from '../types';
@@ -92,8 +100,10 @@ export class GeminiLiveClient {
           },
           realtimeInputConfig: {
             automaticActivityDetection: {
-              silenceDurationMs: 400,
-              prefixPaddingMs: 100,
+              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+              silenceDurationMs: 350,
+              prefixPaddingMs: 80,
             },
           },
         },
@@ -203,134 +213,154 @@ export class GeminiLiveClient {
     return raw;
   }
 
-  private async handleServerMessage(message: LiveServerMessage): Promise<void> {
+  private handleServerMessage(message: LiveServerMessage): void {
     if (message.setupComplete) {
       this.callbacks.onStatusChange('live');
     }
 
     const sc = message.serverContent;
     if (sc) {
+      // 1. Handle interruption and audio playback immediately before React UI updates
       if (sc.interrupted) {
         this.player.interrupt();
       }
 
-      if (sc.inputTranscription?.text) {
-        this.callbacks.onUserTranscript(
-          sc.inputTranscription.text,
-          Boolean(sc.inputTranscription.finished)
-        );
-      }
-
-      if (sc.outputTranscription?.text) {
-        this.callbacks.onModelTranscript(
-          sc.outputTranscription.text,
-          Boolean(sc.outputTranscription.finished)
-        );
-      }
-
+      let fallbackModelText = '';
       if (sc.modelTurn?.parts) {
         for (const part of sc.modelTurn.parts) {
           if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
             this.player.playBase64Pcm(part.inlineData.data, 24000);
           } else if (part.text && !sc.outputTranscription?.text) {
-            this.callbacks.onModelTranscript(part.text, Boolean(sc.turnComplete));
+            fallbackModelText += part.text;
           }
         }
       }
 
-      if (sc.turnComplete) {
-        this.callbacks.onModelTranscript('', true);
-      }
+      // 2. Defer transcript state updates to a microtask so audio playback is never delayed
+      queueMicrotask(() => {
+        if (sc.inputTranscription?.text) {
+          this.callbacks.onUserTranscript(
+            sc.inputTranscription.text,
+            Boolean(sc.inputTranscription.finished)
+          );
+        }
+        if (sc.outputTranscription?.text) {
+          this.callbacks.onModelTranscript(
+            sc.outputTranscription.text,
+            Boolean(sc.outputTranscription.finished)
+          );
+        } else if (fallbackModelText) {
+          this.callbacks.onModelTranscript(fallbackModelText, Boolean(sc.turnComplete));
+        }
+        if (sc.turnComplete) {
+          this.callbacks.onModelTranscript('', true);
+        }
+      });
     }
 
+    // 3. Process tool calls asynchronously without blocking the WebSocket receive loop
     if (message.toolCall?.functionCalls?.length) {
-      for (const call of message.toolCall.functionCalls) {
-        const callId = call.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const name = call.name || 'unknown_tool';
-        const args = (call.args as Record<string, unknown>) || {};
-
-        const logEntry: ToolLogItem = {
-          id: callId,
-          name,
-          args,
-          status: 'running',
-          timestamp: Date.now(),
-        };
-        this.callbacks.onToolLog(logEntry);
-
-        if (!this.active || this.automationHalted) {
-          this.callbacks.onToolLogUpdate(callId, {
-            status: 'stopped',
-            resultSummary: 'Halted by user',
-          });
-          this.sendToolResult(callId, name, {
-            error: 'Automation was halted by the user.',
-          });
-          continue;
-        }
-
-        const execResult = await window.overwork.executeTool(name, args);
-
-        if (!execResult.ok) {
-          const errText = execResult.error || 'Tool execution failed';
-          this.callbacks.onToolLogUpdate(callId, {
-            status: this.automationHalted ? 'stopped' : 'error',
-            resultSummary: errText,
-          });
-          this.sendToolResult(callId, name, { error: errText });
-          continue;
-        }
-
-        if (name === 'take_screenshot') {
-          const shot = execResult.result as ScreenshotResult;
-          this.callbacks.onToolLogUpdate(callId, {
-            status: 'success',
-            resultSummary: `Captured ${shot.width}x${shot.height} screenshot`,
-          });
-
-          if (this.session && this.active) {
-            // Send the screenshot image frame so the model can see the screen
-            this.session.sendRealtimeInput({
-              media: {
-                data: shot.base64,
-                mimeType: shot.mimeType,
-              },
-            });
-          }
-
-          this.sendToolResult(callId, name, {
-            status: 'captured',
-            width: shot.width,
-            height: shot.height,
-          });
-        } else {
-          this.callbacks.onToolLogUpdate(callId, {
-            status: 'success',
-            resultSummary: JSON.stringify(execResult.result),
-          });
-          this.sendToolResult(callId, name, {
-            status: 'ok',
-            result: execResult.result,
-          });
-        }
-      }
+      void this.handleToolCalls(message.toolCall.functionCalls);
     }
   }
 
-  private sendToolResult(id: string, name: string, response: Record<string, unknown>): void {
-    if (!this.session || !this.active) return;
-    try {
-      this.session.sendToolResponse({
-        functionResponses: [
-          {
-            id,
-            name,
-            response,
+  private async handleToolCalls(
+    functionCalls: NonNullable<NonNullable<LiveServerMessage['toolCall']>['functionCalls']>
+  ): Promise<void> {
+    const batchedResponses: FunctionResponse[] = [];
+
+    for (const call of functionCalls) {
+      const callId = call.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const name = call.name || 'unknown_tool';
+      const args = (call.args as Record<string, unknown>) || {};
+
+      const logEntry: ToolLogItem = {
+        id: callId,
+        name,
+        args,
+        status: 'running',
+        timestamp: Date.now(),
+      };
+      this.callbacks.onToolLog(logEntry);
+
+      if (!this.active || this.automationHalted) {
+        this.callbacks.onToolLogUpdate(callId, {
+          status: 'stopped',
+          resultSummary: 'Halted by user',
+        });
+        batchedResponses.push({
+          id: callId,
+          name,
+          response: { error: 'Automation was halted by the user.' },
+        });
+        continue;
+      }
+
+      const execResult = await window.overwork.executeTool(name, args);
+
+      if (!execResult.ok) {
+        const errText = execResult.error || 'Tool execution failed';
+        this.callbacks.onToolLogUpdate(callId, {
+          status: this.automationHalted ? 'stopped' : 'error',
+          resultSummary: errText,
+        });
+        batchedResponses.push({
+          id: callId,
+          name,
+          response: { error: errText },
+        });
+        continue;
+      }
+
+      if (name === 'take_screenshot') {
+        const shot = execResult.result as ScreenshotResult;
+        this.callbacks.onToolLogUpdate(callId, {
+          status: 'success',
+          resultSummary: `Captured ${shot.width}x${shot.height} screenshot`,
+        });
+
+        if (this.session && this.active) {
+          this.session.sendRealtimeInput({
+            media: {
+              data: shot.base64,
+              mimeType: shot.mimeType,
+            },
+          });
+        }
+
+        batchedResponses.push({
+          id: callId,
+          name,
+          response: {
+            status: 'captured',
+            width: shot.width,
+            height: shot.height,
           },
-        ],
-      });
-    } catch {
-      // Ignore send errors if session closed
+        });
+      } else {
+        this.callbacks.onToolLogUpdate(callId, {
+          status: 'success',
+          resultSummary: JSON.stringify(execResult.result),
+        });
+        batchedResponses.push({
+          id: callId,
+          name,
+          response: {
+            status: 'ok',
+            result: execResult.result,
+          },
+        });
+      }
+    }
+
+    if (batchedResponses.length > 0 && this.session && this.active) {
+      try {
+        this.session.sendToolResponse({
+          functionResponses: batchedResponses,
+        });
+      } catch {
+        // Ignore send errors if session closed
+      }
     }
   }
 }
