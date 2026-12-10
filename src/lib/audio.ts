@@ -77,9 +77,9 @@ const PLAYBACK_WORKLET_CODE = `
 class PcmPlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 4-second ring buffer at 24kHz; skip ahead only between chunks if backlog exceeds 2 seconds
-    this.capacity = 24000 * 4;
-    this.maxBacklog = 24000 * 2;
+    // 8-second ring buffer at 24kHz; skip ahead only between chunks if backlog exceeds 6 seconds
+    this.capacity = 24000 * 8;
+    this.maxBacklog = 24000 * 6;
     this.buffer = new Float32Array(this.capacity);
     this.readIndex = 0;
     this.writeIndex = 0;
@@ -100,7 +100,7 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
       }
       if (msg && msg.type === 'samples' && msg.data) {
         const samples = msg.data;
-        // Skip oldest audio only between received chunks if backlog already exceeds 2 seconds
+        // Skip oldest audio only between received chunks if backlog already exceeds 6 seconds
         if (this.available > this.maxBacklog) {
           const drop = this.available - this.maxBacklog;
           this.readIndex = (this.readIndex + drop) % this.capacity;
@@ -273,9 +273,9 @@ export class PcmAudioPlayer {
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
   private playing = false;
-  private onPlayingChange?: (playing: boolean) => void;
+  private onPlayingChange?: (playing: boolean, timestamp: number) => void;
 
-  constructor(onPlayingChange?: (playing: boolean) => void) {
+  constructor(onPlayingChange?: (playing: boolean, timestamp: number) => void) {
     this.onPlayingChange = onPlayingChange;
   }
 
@@ -286,7 +286,7 @@ export class PcmAudioPlayer {
   private setPlaying(next: boolean): void {
     if (this.playing !== next) {
       this.playing = next;
-      this.onPlayingChange?.(next);
+      this.onPlayingChange?.(next, performance.now());
     }
   }
 

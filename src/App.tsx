@@ -11,7 +11,13 @@ import {
   Terminal,
 } from 'lucide-react';
 import { GeminiLiveClient } from './lib/geminiLive';
-import type { ConnectionStatus, ToolLogItem, TranscriptItem } from './types';
+import {
+  LANGUAGE_OPTIONS,
+  type ConnectionStatus,
+  type ToolLogItem,
+  type TranscriptItem,
+  type TurnLatency,
+} from './types';
 import './App.css';
 
 const STATUS_LABELS: Record<ConnectionStatus, string> = {
@@ -20,6 +26,18 @@ const STATUS_LABELS: Record<ConnectionStatus, string> = {
   live: 'Live',
   error: 'Error',
 };
+
+function getLanguageShortLabel(code: string): string {
+  if (!code) return 'Auto';
+  const match = LANGUAGE_OPTIONS.find((opt) => opt.code === code);
+  if (!match) return code;
+  return match.label.split(' (')[0];
+}
+
+function formatLatencySec(ms: number | null): string {
+  if (ms === null) return 'n/a';
+  return `${(ms / 1000).toFixed(1)}s`;
+}
 
 const MAX_TRANSCRIPT_ITEMS = 100;
 const MAX_TOOL_LOG_ITEMS = 50;
@@ -110,9 +128,11 @@ function useThrottledBottomScroll(
 
 export default function App() {
   const [apiKey, setApiKey] = useState<string>('');
+  const [languageCode, setLanguageCode] = useState<string>('');
   const [keyLoaded, setKeyLoaded] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
+  const [languageDraft, setLanguageDraft] = useState('');
   const [keyError, setKeyError] = useState('');
 
   const [status, setStatus] = useState<ConnectionStatus>('offline');
@@ -124,6 +144,7 @@ export default function App() {
 
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [toolLogs, setToolLogs] = useState<ToolLogItem[]>([]);
+  const [latencies, setLatencies] = useState<TurnLatency[]>([]);
   const [textInput, setTextInput] = useState('');
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -131,14 +152,16 @@ export default function App() {
   const toolListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    window.overwork
-      .getApiKey()
-      .then((stored) => {
-        const clean = (stored || '').trim();
-        setApiKey(clean);
-        setKeyDraft(clean);
+    Promise.all([window.overwork.getApiKey(), window.overwork.getLanguage()])
+      .then(([storedKey, storedLang]) => {
+        const cleanKey = (storedKey || '').trim();
+        const cleanLang = (storedLang || '').trim();
+        setApiKey(cleanKey);
+        setKeyDraft(cleanKey);
+        setLanguageCode(cleanLang);
+        setLanguageDraft(cleanLang);
         setKeyLoaded(true);
-        if (!clean) {
+        if (!cleanKey) {
           setShowSettings(true);
         }
       })
@@ -208,6 +231,9 @@ export default function App() {
         onScreenshotCountChange: (count) => {
           setScreenshotCount(count);
         },
+        onTurnLatency: (latency) => {
+          setLatencies((prev) => [...prev, latency].slice(-3));
+        },
         onUserTranscript: (text, isFinal) => {
           appendTranscriptChunk('user', text, isFinal);
         },
@@ -247,7 +273,7 @@ export default function App() {
     setErrorBanner('');
     const client = ensureClient();
     client.setEchoGuard(echoGuard);
-    await client.start(apiKey);
+    await client.start(apiKey, languageCode);
   };
 
   const handleStopAutomation = async () => {
@@ -270,7 +296,7 @@ export default function App() {
     setScreenshotCount(0);
     const client = ensureClient();
     client.setEchoGuard(echoGuard);
-    await client.start(apiKey);
+    await client.start(apiKey, languageCode);
   };
 
   const handleToggleEchoGuard = () => {
@@ -286,11 +312,22 @@ export default function App() {
       setKeyError('Add your Gemini API key to start.');
       return;
     }
+    const langChanged = languageDraft !== languageCode;
     await window.overwork.setApiKey(trimmed);
+    await window.overwork.setLanguage(languageDraft);
     setApiKey(trimmed);
+    setLanguageCode(languageDraft);
     setKeyError('');
     setErrorBanner('');
     setShowSettings(false);
+
+    if (langChanged && (status === 'live' || status === 'connecting')) {
+      const client = ensureClient();
+      client.setEchoGuard(echoGuard);
+      await client.stop();
+      setMicMuted(false);
+      await client.start(trimmed, languageDraft);
+    }
   };
 
   const handleClearKey = async () => {
@@ -330,7 +367,11 @@ export default function App() {
 
           <div className={`status-pill ${status}`}>
             <span className="status-dot" />
-            <span>{STATUS_LABELS[status]}</span>
+            <span>
+              {status === 'live'
+                ? `${STATUS_LABELS[status]} - ${getLanguageShortLabel(languageCode)}`
+                : STATUS_LABELS[status]}
+            </span>
           </div>
 
           <button
@@ -338,6 +379,7 @@ export default function App() {
             className="icon-btn"
             onClick={() => {
               setKeyDraft(apiKey);
+              setLanguageDraft(languageCode);
               setKeyError('');
               setShowSettings(true);
             }}
@@ -359,6 +401,7 @@ export default function App() {
             className="error-action-btn"
             onClick={() => {
               setKeyDraft(apiKey);
+              setLanguageDraft(languageCode);
               setKeyError('');
               setShowSettings(true);
             }}
@@ -435,6 +478,21 @@ export default function App() {
               <Send size={14} />
             </button>
           </form>
+
+          {latencies.length > 0 && (
+            <div className="latency-bar">
+              {(() => {
+                const latest = latencies[latencies.length - 1];
+                return `Last reply: transcript to first audio ${formatLatencySec(
+                  latest.transcriptToFirstAudioMs
+                )}, first audio to playback ${formatLatencySec(
+                  latest.firstAudioToPlaybackMs
+                )}, transcript to turn end ${formatLatencySec(
+                  latest.transcriptToTurnEndMs
+                )}`;
+              })()}
+            </div>
+          )}
         </section>
 
         <section className="panel" aria-label="Tool Activity Log">
@@ -555,6 +613,22 @@ export default function App() {
               autoFocus
             />
 
+            <label className="field-label field-label-spaced" htmlFor="language-select">
+              Language
+            </label>
+            <select
+              id="language-select"
+              className="key-input"
+              value={languageDraft}
+              onChange={(e) => setLanguageDraft(e.target.value)}
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.code || 'auto'} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
             {keyError && <p className="field-error">{keyError}</p>}
 
             <div className="modal-actions">
@@ -577,7 +651,7 @@ export default function App() {
                 </button>
               )}
               <button type="submit" className="btn-primary">
-                Save Key
+                Save Settings
               </button>
             </div>
           </form>

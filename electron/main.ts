@@ -12,12 +12,14 @@ import {
 
 interface ConfigSchema {
   geminiApiKey: string;
+  languageCode: string;
 }
 
 const store = new Store<ConfigSchema>({
   name: 'overwork-config',
   defaults: {
     geminiApiKey: '',
+    languageCode: '',
   },
 });
 
@@ -342,6 +344,14 @@ app.whenReady().then(() => {
 
   ipcMain.handle('settings:clear-api-key', () => {
     store.delete('geminiApiKey');
+  });
+
+  ipcMain.handle('settings:get-language', () => {
+    return store.get('languageCode', '');
+  });
+
+  ipcMain.handle('settings:set-language', (_event, code: string) => {
+    store.set('languageCode', typeof code === 'string' ? code.trim() : '');
   });
 
   ipcMain.handle('desktop:get-screen-size', async () => {

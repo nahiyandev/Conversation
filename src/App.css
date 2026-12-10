@@ -179,6 +179,19 @@
   background-color: #fef3c7;
 }
 
+.latency-bar {
+  padding: 6px 14px;
+  border-top: 1px solid var(--border-color);
+  background-color: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.field-label-spaced {
+  margin-top: 14px;
+}
+
 /* Main Workspace */
 .workspace-grid {
   display: grid;

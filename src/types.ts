@@ -1,5 +1,29 @@
 export type ConnectionStatus = 'offline' | 'connecting' | 'live' | 'error';
 
+export interface LanguageOption {
+  code: string;
+  label: string;
+}
+
+export const LANGUAGE_OPTIONS: LanguageOption[] = [
+  { code: '', label: 'Auto-detect' },
+  { code: 'bn-BD', label: 'Bangla (bn-BD)' },
+  { code: 'en-US', label: 'English (en-US)' },
+  { code: 'hi-IN', label: 'Hindi (hi-IN)' },
+  { code: 'de-DE', label: 'German (de-DE)' },
+  { code: 'es-ES', label: 'Spanish (es-ES)' },
+  { code: 'fr-FR', label: 'French (fr-FR)' },
+  { code: 'ar-EG', label: 'Arabic (ar-EG)' },
+];
+
+export interface TurnLatency {
+  id: string;
+  transcriptToFirstAudioMs: number | null;
+  firstAudioToPlaybackMs: number | null;
+  transcriptToTurnEndMs: number | null;
+  timestamp: number;
+}
+
 export interface TranscriptItem {
   id: string;
   role: 'user' | 'model' | 'system';
@@ -41,6 +65,8 @@ export interface OverworkBridge {
   getApiKey: () => Promise<string>;
   setApiKey: (key: string) => Promise<void>;
   clearApiKey: () => Promise<void>;
+  getLanguage: () => Promise<string>;
+  setLanguage: (code: string) => Promise<void>;
   getScreenSize: () => Promise<ScreenSize>;
   takeScreenshot: () => Promise<ScreenshotResult>;
   setAutomationActive: (active: boolean) => Promise<void>;

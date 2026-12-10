@@ -22,6 +22,8 @@ contextBridge.exposeInMainWorld('overwork', {
   getApiKey: (): Promise<string> => ipcRenderer.invoke('settings:get-api-key'),
   setApiKey: (key: string): Promise<void> => ipcRenderer.invoke('settings:set-api-key', key),
   clearApiKey: (): Promise<void> => ipcRenderer.invoke('settings:clear-api-key'),
+  getLanguage: (): Promise<string> => ipcRenderer.invoke('settings:get-language'),
+  setLanguage: (code: string): Promise<void> => ipcRenderer.invoke('settings:set-language', code),
 
   getScreenSize: (): Promise<ScreenSize> => ipcRenderer.invoke('desktop:get-screen-size'),
   takeScreenshot: (): Promise<ScreenshotResult> => ipcRenderer.invoke('desktop:take-screenshot'),

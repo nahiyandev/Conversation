@@ -4,18 +4,22 @@ import {
   Modality,
   StartSensitivity,
   type FunctionResponse,
+  type LiveConnectConfig,
   type LiveServerMessage,
   type Session,
 } from '@google/genai';
 import { MicrophoneStreamer, PcmAudioPlayer } from './audio';
 import { desktopTools } from './tools';
-import type { ConnectionStatus, ScreenshotResult, ToolLogItem } from '../types';
+import type { ConnectionStatus, ScreenshotResult, ToolLogItem, TurnLatency } from '../types';
 
 export const LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 
 const SYSTEM_INSTRUCTION = [
   'You are Overwork AI, a helpful real-time voice desktop assistant.',
   'Detect the language the user is speaking automatically. Always reply in the same language the user just spoke. Transcribe the user\'s speech in that same language. Never switch to another language on your own, and never default to English. If the user switches to a different language, follow the new language immediately.',
+  'Answer spoken questions immediately with voice, without calling any tool first.',
+  'Call take_screenshot, get_screen_size, move_mouse, click, double_click, type_text, press_key, hotkey, or scroll ONLY when the user asks you to look at the screen or do something on the computer. Never call tools to answer a question, and never take a screenshot before replying to a question.',
+  'Keep spoken replies short: 1-3 sentences unless the user asks for detail. Long replies make the conversation feel slow.',
   'You can see the screen using take_screenshot and get_screen_size, and control the mouse and keyboard using move_mouse, click, double_click, type_text, press_key, hotkey, and scroll.',
   'Take a screenshot only when the screen has actually changed or coordinates are unknown; never call take_screenshot before every click, and reuse the last screenshot when nothing changed.',
   'Screenshot images are scaled to max 1024px wide; always map coordinates to the actual screen dimensions (screenWidth x screenHeight) when calling move_mouse.',
@@ -28,6 +32,7 @@ export interface GeminiLiveCallbacks {
   onStatusChange: (status: ConnectionStatus, errorMessage?: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
   onScreenshotCountChange?: (count: number) => void;
+  onTurnLatency?: (latency: TurnLatency) => void;
   onUserTranscript: (text: string, isFinal: boolean) => void;
   onModelTranscript: (text: string, isFinal: boolean) => void;
   onToolLog: (entry: ToolLogItem) => void;
@@ -46,10 +51,18 @@ export class GeminiLiveClient {
   private aiSpeaking = false;
   private screenshotCount = 0;
 
+  // Per-turn latency timestamps (performance.now())
+  private tTranscript: number | null = null;
+  private tFirstAudio: number | null = null;
+  private tPlaying: number | null = null;
+
   constructor(callbacks: GeminiLiveCallbacks) {
     this.callbacks = callbacks;
-    this.player = new PcmAudioPlayer((speaking) => {
+    this.player = new PcmAudioPlayer((speaking, timestamp) => {
       this.aiSpeaking = speaking;
+      if (speaking && this.tFirstAudio !== null && this.tPlaying === null) {
+        this.tPlaying = timestamp;
+      }
       this.syncMicMute();
       this.callbacks.onSpeakingChange?.(speaking);
     });
@@ -73,7 +86,7 @@ export class GeminiLiveClient {
     this.syncMicMute();
   }
 
-  async start(apiKey: string): Promise<void> {
+  async start(apiKey: string, languageCode = ''): Promise<void> {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       this.callbacks.onStatusChange('error', 'Add your Gemini API key to start.');
@@ -84,6 +97,9 @@ export class GeminiLiveClient {
     this.automationHalted = false;
     this.aiSpeaking = false;
     this.screenshotCount = 0;
+    this.tTranscript = null;
+    this.tFirstAudio = null;
+    this.tPlaying = null;
     this.callbacks.onScreenshotCountChange?.(0);
     this.callbacks.onStatusChange('connecting');
 
@@ -95,26 +111,32 @@ export class GeminiLiveClient {
       });
       await window.overwork.setAutomationActive(true);
 
-      this.session = await ai.live.connect({
-        model: LIVE_MODEL,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          systemInstruction: SYSTEM_INSTRUCTION,
-          tools: desktopTools,
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
-          realtimeInputConfig: {
-            automaticActivityDetection: {
-              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-              silenceDurationMs: 350,
-              prefixPaddingMs: 80,
-            },
+      const trimmedLang = languageCode.trim();
+      const liveConfig: LiveConnectConfig = {
+        responseModalities: [Modality.AUDIO],
+        systemInstruction: SYSTEM_INSTRUCTION,
+        tools: desktopTools,
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        thinkingConfig: {
+          thinkingBudget: 0,
+        },
+        realtimeInputConfig: {
+          automaticActivityDetection: {
+            startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+            endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+            silenceDurationMs: 350,
+            prefixPaddingMs: 80,
           },
         },
+      };
+      if (trimmedLang) {
+        liveConfig.speechConfig = { languageCode: trimmedLang };
+      }
+
+      this.session = await ai.live.connect({
+        model: LIVE_MODEL,
+        config: liveConfig,
         callbacks: {
           onopen: () => {
             this.active = true;
@@ -179,6 +201,9 @@ export class GeminiLiveClient {
     this.active = false;
     this.automationHalted = true;
     this.aiSpeaking = false;
+    this.tTranscript = null;
+    this.tFirstAudio = null;
+    this.tPlaying = null;
     this.mic.stop();
     this.player.close();
     await window.overwork.setAutomationActive(false);
@@ -233,17 +258,55 @@ export class GeminiLiveClient {
       if (sc.interrupted) {
         this.player.interrupt();
         this.aiSpeaking = false;
+        this.tFirstAudio = null;
+        this.tPlaying = null;
         this.syncMicMute();
+      }
+
+      if (sc.inputTranscription?.text && this.tTranscript === null) {
+        this.tTranscript = performance.now();
       }
 
       let fallbackModelText = '';
       if (sc.modelTurn?.parts) {
         for (const part of sc.modelTurn.parts) {
           if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
+            if (this.tFirstAudio === null) {
+              this.tFirstAudio = performance.now();
+            }
             this.player.playBase64Pcm(part.inlineData.data, 24000);
           } else if (part.text && !sc.outputTranscription?.text) {
             fallbackModelText += part.text;
           }
+        }
+      }
+
+      if (sc.turnComplete || sc.generationComplete) {
+        if (this.tFirstAudio !== null) {
+          const tDone = performance.now();
+          const transcriptToFirstAudioMs =
+            this.tTranscript !== null ? Math.max(0, this.tFirstAudio - this.tTranscript) : null;
+          const firstAudioToPlaybackMs =
+            this.tPlaying !== null ? Math.max(0, this.tPlaying - this.tFirstAudio) : null;
+          const transcriptToTurnEndMs =
+            this.tTranscript !== null ? Math.max(0, tDone - this.tTranscript) : null;
+
+          const latency: TurnLatency = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            transcriptToFirstAudioMs,
+            firstAudioToPlaybackMs,
+            transcriptToTurnEndMs,
+            timestamp: Date.now(),
+          };
+          const fmt = (ms: number | null) => (ms === null ? 'n/a' : `${(ms / 1000).toFixed(2)}s`);
+          console.info(
+            `[Latency] transcript->firstAudio=${fmt(transcriptToFirstAudioMs)}, firstAudio->playback=${fmt(firstAudioToPlaybackMs)}, transcript->turnEnd=${fmt(transcriptToTurnEndMs)}`
+          );
+          this.callbacks.onTurnLatency?.(latency);
+
+          this.tTranscript = null;
+          this.tFirstAudio = null;
+          this.tPlaying = null;
         }
       }
 
