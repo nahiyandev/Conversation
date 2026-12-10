@@ -24,12 +24,19 @@ export interface TurnLatency {
   timestamp: number;
 }
 
+export interface InputLatency {
+  id: string;
+  speechToTranscriptMs: number;
+  timestamp: number;
+}
+
 export interface TranscriptItem {
   id: string;
   role: 'user' | 'model' | 'system';
   text: string;
   timestamp: number;
   final?: boolean;
+  interim?: boolean;
 }
 
 export interface ToolLogItem {

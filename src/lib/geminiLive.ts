@@ -8,9 +8,15 @@ import {
   type LiveServerMessage,
   type Session,
 } from '@google/genai';
-import { MicrophoneStreamer, PcmAudioPlayer } from './audio';
+import { MicrophoneStreamer, PcmAudioPlayer, type MicChunkInfo } from './audio';
 import { desktopTools } from './tools';
-import type { ConnectionStatus, ScreenshotResult, ToolLogItem, TurnLatency } from '../types';
+import type {
+  ConnectionStatus,
+  InputLatency,
+  ScreenshotResult,
+  ToolLogItem,
+  TurnLatency,
+} from '../types';
 
 export const LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 
@@ -27,13 +33,16 @@ const SYSTEM_INSTRUCTION = [
 ].join(' ');
 
 const READ_ONLY_TOOLS = new Set(['take_screenshot', 'get_screen_size']);
+const SPEECH_RMS_THRESHOLD = 0.012;
+const SILENCE_RESET_MS = 700;
 
 export interface GeminiLiveCallbacks {
   onStatusChange: (status: ConnectionStatus, errorMessage?: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
   onScreenshotCountChange?: (count: number) => void;
   onTurnLatency?: (latency: TurnLatency) => void;
-  onUserTranscript: (text: string, isFinal: boolean) => void;
+  onInputLatency?: (latency: InputLatency) => void;
+  onUserTranscript: (text: string, isFinal: boolean, interim?: boolean) => void;
   onModelTranscript: (text: string, isFinal: boolean) => void;
   onToolLog: (entry: ToolLogItem) => void;
   onToolLogUpdate: (id: string, patch: Partial<ToolLogItem>) => void;
@@ -56,6 +65,14 @@ export class GeminiLiveClient {
   private tFirstAudio: number | null = null;
   private tPlaying: number | null = null;
 
+  // Input speech-to-transcript tracking
+  private tSpeechStart: number | null = null;
+  private inSpeechUtterance = false;
+  private lastSilenceAtMs = 0;
+  private inputTranscriptRecorded = false;
+  private lastGateLogMs = 0;
+  private effectiveMuted = false;
+
   constructor(callbacks: GeminiLiveCallbacks) {
     this.callbacks = callbacks;
     this.player = new PcmAudioPlayer((speaking, timestamp) => {
@@ -63,13 +80,27 @@ export class GeminiLiveClient {
       if (speaking && this.tFirstAudio !== null && this.tPlaying === null) {
         this.tPlaying = timestamp;
       }
-      this.syncMicMute();
+      this.syncMicMute(speaking ? 'aiSpeaking=true' : 'aiSpeaking=false');
       this.callbacks.onSpeakingChange?.(speaking);
     });
   }
 
-  private syncMicMute(): void {
-    this.mic.setMuted(this.micMuted || (this.echoGuard && this.aiSpeaking));
+  private syncMicMute(reason = 'state-change'): void {
+    const shouldMute = this.micMuted || (this.echoGuard && this.aiSpeaking);
+    if (shouldMute !== this.effectiveMuted) {
+      this.effectiveMuted = shouldMute;
+      console.info(
+        `[EchoGuard] mic muted=${shouldMute} (${reason}, micMuted=${this.micMuted}, echoGuard=${this.echoGuard}, aiSpeaking=${this.aiSpeaking}) at T=${performance.now().toFixed(1)}ms`
+      );
+      if (shouldMute && this.session && this.active) {
+        try {
+          this.session.sendRealtimeInput({ audioStreamEnd: true });
+        } catch {
+          // Ignore send errors while socket is closing
+        }
+      }
+    }
+    this.mic.setMuted(shouldMute, reason);
   }
 
   isActive(): boolean {
@@ -78,12 +109,12 @@ export class GeminiLiveClient {
 
   setMicMuted(muted: boolean): void {
     this.micMuted = muted;
-    this.syncMicMute();
+    this.syncMicMute(muted ? 'user-mute' : 'user-unmute');
   }
 
   setEchoGuard(enabled: boolean): void {
     this.echoGuard = enabled;
-    this.syncMicMute();
+    this.syncMicMute(enabled ? 'echoGuard-on' : 'echoGuard-off');
   }
 
   async start(apiKey: string, languageCode = ''): Promise<void> {
@@ -100,6 +131,11 @@ export class GeminiLiveClient {
     this.tTranscript = null;
     this.tFirstAudio = null;
     this.tPlaying = null;
+    this.tSpeechStart = null;
+    this.inSpeechUtterance = false;
+    this.lastSilenceAtMs = 0;
+    this.inputTranscriptRecorded = false;
+    this.effectiveMuted = false;
     this.callbacks.onScreenshotCountChange?.(0);
     this.callbacks.onStatusChange('connecting');
 
@@ -166,18 +202,50 @@ export class GeminiLiveClient {
       });
 
       this.active = true;
-      await this.mic.start((base64Pcm) => {
-        if (this.session && this.active && !this.micMuted && !(this.echoGuard && this.aiSpeaking)) {
-          try {
-            this.session.sendRealtimeInput({
-              audio: {
-                data: base64Pcm,
-                mimeType: 'audio/pcm;rate=16000',
-              },
-            });
-          } catch {
-            // Ignore send errors while socket is closing
+      await this.mic.start((chunk: MicChunkInfo) => {
+        if (!this.session || !this.active) return;
+
+        if (this.micMuted || (this.echoGuard && this.aiSpeaking)) {
+          if (chunk.capturedAtMs - this.lastGateLogMs > 1000) {
+            this.lastGateLogMs = chunk.capturedAtMs;
+            console.info(
+              `[MicGate] Callback gate blocked chunk (micMuted=${this.micMuted}, echoGuard=${this.echoGuard}, aiSpeaking=${this.aiSpeaking}, rms=${chunk.rms.toFixed(4)})`
+            );
           }
+          return;
+        }
+
+        if (chunk.rms >= SPEECH_RMS_THRESHOLD) {
+          if (!this.inSpeechUtterance) {
+            this.inSpeechUtterance = true;
+            this.tSpeechStart = chunk.capturedAtMs;
+            this.inputTranscriptRecorded = false;
+            console.info(
+              `[Mic] Speech onset rms=${chunk.rms.toFixed(4)} at T=${this.tSpeechStart.toFixed(1)}ms`
+            );
+          }
+          this.lastSilenceAtMs = 0;
+        } else if (this.inSpeechUtterance) {
+          if (this.lastSilenceAtMs === 0) {
+            this.lastSilenceAtMs = chunk.capturedAtMs;
+          } else if (chunk.capturedAtMs - this.lastSilenceAtMs >= SILENCE_RESET_MS) {
+            this.inSpeechUtterance = false;
+          }
+        }
+
+        try {
+          this.session.sendRealtimeInput({
+            audio: {
+              data: chunk.base64,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+          const ws = (this.session as unknown as { conn?: { bufferedAmount?: number } }).conn;
+          if (ws && typeof ws.bufferedAmount === 'number' && ws.bufferedAmount > 8192) {
+            console.info(`[Mic] WebSocket backpressure bufferedAmount=${ws.bufferedAmount} bytes`);
+          }
+        } catch {
+          // Ignore send errors while socket is closing
         }
       });
 
@@ -204,6 +272,11 @@ export class GeminiLiveClient {
     this.tTranscript = null;
     this.tFirstAudio = null;
     this.tPlaying = null;
+    this.tSpeechStart = null;
+    this.inSpeechUtterance = false;
+    this.lastSilenceAtMs = 0;
+    this.inputTranscriptRecorded = false;
+    this.effectiveMuted = false;
     this.mic.stop();
     this.player.close();
     await window.overwork.setAutomationActive(false);
@@ -260,10 +333,33 @@ export class GeminiLiveClient {
         this.aiSpeaking = false;
         this.tFirstAudio = null;
         this.tPlaying = null;
-        this.syncMicMute();
+        this.syncMicMute('interrupted');
       }
 
-      if (sc.inputTranscription?.text && this.tTranscript === null) {
+      const interimText = sc.interimInputTranscription?.text;
+      const inputText = sc.inputTranscription?.text;
+      const inputFinished = Boolean(sc.inputTranscription?.finished);
+
+      if (interimText || inputText) {
+        const now = performance.now();
+        console.info(
+          `[InputTranscript] source=${interimText ? 'interim' : 'final'} finished=${inputFinished} at T=${now.toFixed(1)}ms text="${interimText || inputText}"`
+        );
+        if (this.tSpeechStart !== null && !this.inputTranscriptRecorded) {
+          this.inputTranscriptRecorded = true;
+          const speechToTranscriptMs = Math.max(0, now - this.tSpeechStart);
+          console.info(
+            `[InputLatency] speech->transcript=${(speechToTranscriptMs / 1000).toFixed(2)}s`
+          );
+          this.callbacks.onInputLatency?.({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            speechToTranscriptMs,
+            timestamp: Date.now(),
+          });
+        }
+      }
+
+      if (inputText && this.tTranscript === null) {
         this.tTranscript = performance.now();
       }
 
@@ -312,11 +408,11 @@ export class GeminiLiveClient {
 
       // 2. Defer transcript state updates to a microtask so audio playback is never delayed
       queueMicrotask(() => {
-        if (sc.inputTranscription?.text) {
-          this.callbacks.onUserTranscript(
-            sc.inputTranscription.text,
-            Boolean(sc.inputTranscription.finished)
-          );
+        if (interimText) {
+          this.callbacks.onUserTranscript(interimText, false, true);
+        }
+        if (inputText || inputFinished) {
+          this.callbacks.onUserTranscript(inputText ?? '', inputFinished, false);
         }
         if (sc.outputTranscription?.text) {
           this.callbacks.onModelTranscript(

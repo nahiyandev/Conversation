@@ -14,6 +14,7 @@ import { GeminiLiveClient } from './lib/geminiLive';
 import {
   LANGUAGE_OPTIONS,
   type ConnectionStatus,
+  type InputLatency,
   type ToolLogItem,
   type TranscriptItem,
   type TurnLatency,
@@ -145,6 +146,7 @@ export default function App() {
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [toolLogs, setToolLogs] = useState<ToolLogItem[]>([]);
   const [latencies, setLatencies] = useState<TurnLatency[]>([]);
+  const [inputLatencies, setInputLatencies] = useState<InputLatency[]>([]);
   const [textInput, setTextInput] = useState('');
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -179,22 +181,41 @@ export default function App() {
   useThrottledBottomScroll(toolListRef, toolLogs);
 
   const appendTranscriptChunk = useCallback(
-    (role: 'user' | 'model', chunk: string, isFinal: boolean) => {
+    (role: 'user' | 'model', chunk: string, isFinal: boolean, isInterim = false) => {
       setTranscript((prev) => {
-        const last = prev[prev.length - 1];
+        const next = prev.slice();
+        const last = next[next.length - 1];
 
-        if (last && last.role === role && !last.final) {
-          const next = prev.slice();
+        // Finalize any open opposite-role bubble before starting a new turn
+        if (last && last.role !== role && !last.final) {
           next[next.length - 1] = {
             ...last,
-            text: chunk ? `${last.text}${chunk}` : last.text,
+            final: true,
+            interim: false,
+          };
+        }
+
+        const currentLast = next[next.length - 1];
+        if (currentLast && currentLast.role === role && !currentLast.final) {
+          let updatedText = currentLast.text;
+          if (isInterim) {
+            updatedText = chunk || currentLast.text;
+          } else if (currentLast.interim) {
+            updatedText = chunk || currentLast.text;
+          } else if (chunk) {
+            updatedText = `${currentLast.text}${chunk}`;
+          }
+          next[next.length - 1] = {
+            ...currentLast,
+            text: updatedText,
             final: isFinal,
+            interim: isInterim,
           };
           return next;
         }
 
         if (!chunk.trim()) {
-          return prev;
+          return next;
         }
 
         const nextItem: TranscriptItem = {
@@ -203,8 +224,9 @@ export default function App() {
           text: chunk,
           timestamp: Date.now(),
           final: isFinal,
+          interim: isInterim,
         };
-        const next = [...prev, nextItem];
+        next.push(nextItem);
         return next.length > MAX_TRANSCRIPT_ITEMS ? next.slice(-MAX_TRANSCRIPT_ITEMS) : next;
       });
     },
@@ -234,11 +256,14 @@ export default function App() {
         onTurnLatency: (latency) => {
           setLatencies((prev) => [...prev, latency].slice(-3));
         },
-        onUserTranscript: (text, isFinal) => {
-          appendTranscriptChunk('user', text, isFinal);
+        onInputLatency: (latency) => {
+          setInputLatencies((prev) => [...prev, latency].slice(-3));
+        },
+        onUserTranscript: (text, isFinal, interim) => {
+          appendTranscriptChunk('user', text, isFinal, Boolean(interim));
         },
         onModelTranscript: (text, isFinal) => {
-          appendTranscriptChunk('model', text, isFinal);
+          appendTranscriptChunk('model', text, isFinal, false);
         },
         onToolLog: (entry) => {
           setToolLogs((prev) => {
@@ -479,18 +504,29 @@ export default function App() {
             </button>
           </form>
 
-          {latencies.length > 0 && (
+          {(latencies.length > 0 || inputLatencies.length > 0) && (
             <div className="latency-bar">
-              {(() => {
-                const latest = latencies[latencies.length - 1];
-                return `Last reply: transcript to first audio ${formatLatencySec(
-                  latest.transcriptToFirstAudioMs
-                )}, first audio to playback ${formatLatencySec(
-                  latest.firstAudioToPlaybackMs
-                )}, transcript to turn end ${formatLatencySec(
-                  latest.transcriptToTurnEndMs
-                )}`;
-              })()}
+              {latencies.length > 0 && (
+                <div>
+                  {(() => {
+                    const latest = latencies[latencies.length - 1];
+                    return `Last reply: transcript to first audio ${formatLatencySec(
+                      latest.transcriptToFirstAudioMs
+                    )}, first audio to playback ${formatLatencySec(
+                      latest.firstAudioToPlaybackMs
+                    )}, transcript to turn end ${formatLatencySec(
+                      latest.transcriptToTurnEndMs
+                    )}`;
+                  })()}
+                </div>
+              )}
+              {inputLatencies.length > 0 && (
+                <div>
+                  {`Last input: speech to transcript ${formatLatencySec(
+                    inputLatencies[inputLatencies.length - 1].speechToTranscriptMs
+                  )}`}
+                </div>
+              )}
             </div>
           )}
         </section>
