@@ -1,4 +1,5 @@
-import { app, BrowserWindow, desktopCapturer, ipcMain, session } from 'electron';
+import { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } from 'electron';
+import fs from 'fs';
 import path from 'path';
 import Store from 'electron-store';
 import {
@@ -182,6 +183,219 @@ async function captureScreen(): Promise<{
   };
 }
 
+const SITE_ALIASES: Record<string, string> = {
+  youtube: 'https://www.youtube.com',
+  google: 'https://www.google.com',
+  gmail: 'https://mail.google.com',
+  github: 'https://github.com',
+  gemini: 'https://gemini.google.com',
+  wikipedia: 'https://www.wikipedia.org',
+  reddit: 'https://www.reddit.com',
+  linkedin: 'https://www.linkedin.com',
+  facebook: 'https://www.facebook.com',
+  x: 'https://x.com',
+  twitter: 'https://x.com',
+};
+
+function getSystem32Exe(exeName: string): string {
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  return path.join(winDir, 'System32', exeName);
+}
+
+const APP_CANDIDATES: Record<string, () => string[]> = {
+  notepad: () => [getSystem32Exe('notepad.exe')],
+  calculator: () => [getSystem32Exe('calc.exe')],
+  calc: () => [getSystem32Exe('calc.exe')],
+  paint: () => [getSystem32Exe('mspaint.exe')],
+  mspaint: () => [getSystem32Exe('mspaint.exe')],
+  explorer: () => [path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe')],
+  'file explorer': () => [path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe')],
+  cmd: () => [getSystem32Exe('cmd.exe')],
+  'command prompt': () => [getSystem32Exe('cmd.exe')],
+  powershell: () => [path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')],
+  'task manager': () => [getSystem32Exe('Taskmgr.exe')],
+  chrome: () => [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+  ],
+  'google chrome': () => APP_CANDIDATES.chrome(),
+  edge: () => [
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe'),
+  ],
+  'microsoft edge': () => APP_CANDIDATES.edge(),
+  vscode: () => [
+    path.join(process.env.LOCALAPPDATA || '', 'Programs\\Microsoft VS Code\\Code.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft VS Code\\Code.exe'),
+  ],
+  'vs code': () => APP_CANDIDATES.vscode(),
+  'visual studio code': () => APP_CANDIDATES.vscode(),
+};
+
+async function collectStartMenuShortcuts(): Promise<Array<{ name: string; filePath: string }>> {
+  const roots = [
+    path.join(process.env.APPDATA || '', 'Microsoft\\Windows\\Start Menu\\Programs'),
+    path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft\\Windows\\Start Menu\\Programs'),
+  ].filter(Boolean);
+
+  const results: Array<{ name: string; filePath: string }> = [];
+  async function walk(dir: string): Promise<void> {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.lnk')) {
+        results.push({
+          name: entry.name.slice(0, -4),
+          filePath: fullPath,
+        });
+      }
+    }
+  }
+
+  for (const root of roots) {
+    await walk(root);
+  }
+  return results;
+}
+
+async function openAppOrWebsite(
+  rawTarget: string
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'open_app_or_website requires a target name or URL.' };
+  }
+
+  const lower = trimmed.toLowerCase();
+
+  // 1. Explicit http/https URL
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, error: `Invalid URL: "${trimmed}"` };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: `Unsupported URL protocol: "${parsed.protocol}"` };
+    }
+    await shell.openExternal(parsed.toString());
+    return { ok: true, result: { opened: parsed.toString(), kind: 'website' } };
+  }
+
+  // 2. Known website alias or bare domain (e.g. "youtube" or "example.com")
+  if (lower in SITE_ALIASES) {
+    const url = SITE_ALIASES[lower];
+    await shell.openExternal(url);
+    return { ok: true, result: { opened: url, kind: 'website' } };
+  }
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(trimmed) && !fs.existsSync(trimmed)) {
+    const url = `https://${trimmed}`;
+    await shell.openExternal(url);
+    return { ok: true, result: { opened: url, kind: 'website' } };
+  }
+
+  // 3. Direct filesystem path
+  if (fs.existsSync(trimmed)) {
+    const errMsg = await shell.openPath(trimmed);
+    if (errMsg) return { ok: false, error: errMsg };
+    return { ok: true, result: { opened: trimmed, kind: 'app' } };
+  }
+
+  // 4. Known Windows / common app candidates
+  if (lower in APP_CANDIDATES) {
+    const candidates = APP_CANDIDATES[lower]();
+    for (const candidate of candidates) {
+      if (candidate && fs.existsSync(candidate)) {
+        const errMsg = await shell.openPath(candidate);
+        if (!errMsg) {
+          return { ok: true, result: { opened: trimmed, kind: 'app', path: candidate } };
+        }
+      }
+    }
+  }
+
+  // 5. Start Menu shortcut search
+  const shortcuts = await collectStartMenuShortcuts();
+  const exactMatches = shortcuts.filter((s) => s.name.toLowerCase() === lower);
+  if (exactMatches.length === 1) {
+    const errMsg = await shell.openPath(exactMatches[0].filePath);
+    if (errMsg) return { ok: false, error: errMsg };
+    return {
+      ok: true,
+      result: { opened: exactMatches[0].name, kind: 'app', path: exactMatches[0].filePath },
+    };
+  }
+
+  const partialMatches = shortcuts.filter(
+    (s) => s.name.toLowerCase().includes(lower) && !s.name.toLowerCase().includes('uninstall')
+  );
+  if (partialMatches.length === 1) {
+    const errMsg = await shell.openPath(partialMatches[0].filePath);
+    if (errMsg) return { ok: false, error: errMsg };
+    return {
+      ok: true,
+      result: { opened: partialMatches[0].name, kind: 'app', path: partialMatches[0].filePath },
+    };
+  }
+  if (partialMatches.length > 1) {
+    const names = Array.from(new Set(partialMatches.map((m) => m.name))).slice(0, 5);
+    return {
+      ok: false,
+      error: `Ambiguous app name "${trimmed}". Matches: ${names.join(', ')}. Ask the user which one to open.`,
+    };
+  }
+
+  return {
+    ok: false,
+    error: `Could not find application or website "${trimmed}". Ask the user for a more specific name or URL.`,
+  };
+}
+
+async function saveSpokenNote(
+  content: string
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'take_note requires non-empty content.' };
+  }
+  const userDataDir = app.getPath('userData');
+  await fs.promises.mkdir(userDataDir, { recursive: true });
+  const notesPath = path.join(userDataDir, 'notes.txt');
+  const now = new Date();
+  const timestamp = now.toISOString();
+  const localLabel = `${now.toLocaleDateString()} ${now.toLocaleTimeString()}`;
+  const line = `[${localLabel}] ${trimmed}\n`;
+  await fs.promises.appendFile(notesPath, line, 'utf8');
+  return {
+    ok: true,
+    result: { saved: true, timestamp, localTime: localLabel, file: notesPath, content: trimmed },
+  };
+}
+
+function getCurrentTimeAndDate(): { ok: boolean; result: unknown } {
+  const now = new Date();
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+  return {
+    ok: true,
+    result: {
+      time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      date: now.toLocaleDateString([], { year: 'numeric', month: 'long', day: 'numeric' }),
+      weekday: now.toLocaleDateString([], { weekday: 'long' }),
+      timezone,
+      iso: now.toISOString(),
+    },
+  };
+}
+
 async function executeAutomationTool(
   name: string,
   args: Record<string, unknown>
@@ -284,6 +498,20 @@ async function executeAutomationTool(
           return { ok: false, error: `Unsupported scroll direction: "${direction}"` };
         }
         return { ok: true, result: { direction, amount } };
+      }
+
+      case 'open_app_or_website': {
+        const target = typeof args.target === 'string' ? args.target : '';
+        return openAppOrWebsite(target);
+      }
+
+      case 'take_note': {
+        const content = typeof args.content === 'string' ? args.content : '';
+        return saveSpokenNote(content);
+      }
+
+      case 'get_time_and_date': {
+        return getCurrentTimeAndDate();
       }
 
       default:

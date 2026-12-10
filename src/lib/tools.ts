@@ -126,6 +126,46 @@ export const desktopFunctionDeclarations: FunctionDeclaration[] = [
       properties: {},
     },
   },
+  {
+    name: 'open_app_or_website',
+    description:
+      'Open a website URL or a desktop application by name when the user asks (for example "open YouTube" or "open Notepad"). If the name matches multiple apps, ask the user which one to open.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: {
+          type: Type.STRING,
+          description:
+            'The website URL, domain, or desktop application name/path to open.',
+        },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'take_note',
+    description:
+      'Save a spoken note with a timestamp to the local notes file when the user asks to take or save a note.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        content: {
+          type: Type.STRING,
+          description: 'The text content of the note to save.',
+        },
+      },
+      required: ['content'],
+    },
+  },
+  {
+    name: 'get_time_and_date',
+    description:
+      'Return the current local time, date, weekday, and timezone when the user asks what time or date it is.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
 ];
 
 export const desktopTools: Tool[] = [
