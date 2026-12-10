@@ -16,7 +16,7 @@ Overwork AI is a standalone Windows desktop application for real-time voice conv
 
 ## How to Install
 
-1. Download `Overwork AI Setup 1.0.1.exe` from the [GitHub Releases](https://github.com/nahiyandev/Conversation/releases) page.
+1. Download `Overwork AI Setup 1.0.2.exe` from the [GitHub Releases](https://github.com/nahiyandev/Conversation/releases) page.
 2. Run the installer and follow the setup wizard (Windows 10/11 64-bit).
 3. Launch **Overwork AI** from the Start menu or Desktop shortcut.
 

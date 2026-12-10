@@ -157,9 +157,6 @@ export class GeminiLiveClient {
         tools: desktopTools,
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        thinkingConfig: {
-          thinkingBudget: 0,
-        },
         realtimeInputConfig: {
           automaticActivityDetection: {
             startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
