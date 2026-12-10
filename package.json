@@ -2,6 +2,7 @@
   "name": "overwork-ai-desktop",
   "version": "1.0.0",
   "description": "Overwork AI - Live voice assistant with Gemini Live API and desktop cursor/keyboard control",
+  "author": "Overwork AI",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && tsc -p tsconfig.electron.json && electron .\"",
