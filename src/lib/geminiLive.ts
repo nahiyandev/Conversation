@@ -120,7 +120,7 @@ export class GeminiLiveClient {
     this.syncMicMute(enabled ? 'echoGuard-on' : 'echoGuard-off');
   }
 
-  async start(apiKey: string, languageCode = ''): Promise<void> {
+  async start(apiKey: string, languageCode = '', micDeviceId = 'default'): Promise<void> {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       this.callbacks.onStatusChange('error', 'Add your Gemini API key to start.');
@@ -247,7 +247,7 @@ export class GeminiLiveClient {
         } catch {
           // Ignore send errors while socket is closing
         }
-      });
+      }, micDeviceId);
 
       this.callbacks.onStatusChange('live');
     } catch (err) {

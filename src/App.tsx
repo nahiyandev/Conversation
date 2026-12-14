@@ -7,14 +7,18 @@ import {
   MicOff,
   Send,
   Settings,
+  SlidersHorizontal,
   Square,
   Terminal,
 } from 'lucide-react';
+import SageSettings from './components/SageSettings';
 import { GeminiLiveClient } from './lib/geminiLive';
 import {
+  DEFAULT_SAGE_PREFS,
   LANGUAGE_OPTIONS,
   type ConnectionStatus,
   type InputLatency,
+  type SagePrefs,
   type ToolLogItem,
   type TranscriptItem,
   type TurnLatency,
@@ -135,6 +139,8 @@ export default function App() {
   const [keyDraft, setKeyDraft] = useState('');
   const [languageDraft, setLanguageDraft] = useState('');
   const [keyError, setKeyError] = useState('');
+  const [sagePrefs, setSagePrefs] = useState<SagePrefs>(DEFAULT_SAGE_PREFS);
+  const [showSageSettings, setShowSageSettings] = useState(false);
 
   const [status, setStatus] = useState<ConnectionStatus>('offline');
   const [errorBanner, setErrorBanner] = useState<string>('');
@@ -154,14 +160,21 @@ export default function App() {
   const toolListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    Promise.all([window.overwork.getApiKey(), window.overwork.getLanguage()])
-      .then(([storedKey, storedLang]) => {
+    Promise.all([
+      window.overwork.getApiKey(),
+      window.overwork.getLanguage(),
+      window.overwork.getSagePrefs(),
+    ])
+      .then(([storedKey, storedLang, storedSage]) => {
         const cleanKey = (storedKey || '').trim();
         const cleanLang = (storedLang || '').trim();
         setApiKey(cleanKey);
         setKeyDraft(cleanKey);
         setLanguageCode(cleanLang);
         setLanguageDraft(cleanLang);
+        if (storedSage) {
+          setSagePrefs(storedSage);
+        }
         setKeyLoaded(true);
         if (!cleanKey) {
           setShowSettings(true);
@@ -176,6 +189,56 @@ export default function App() {
       void clientRef.current?.stop();
     };
   }, []);
+
+  // Apply theme and ambient light CSS attributes to document root
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-ambient-color', sagePrefs.ambientColor);
+    root.setAttribute('data-ambient-intensity', sagePrefs.ambientIntensity);
+
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const applyResolvedTheme = () => {
+      const resolved =
+        sagePrefs.theme === 'system'
+          ? media.matches
+            ? 'dark'
+            : 'light'
+          : sagePrefs.theme;
+      root.setAttribute('data-theme', resolved);
+    };
+
+    applyResolvedTheme();
+    media.addEventListener('change', applyResolvedTheme);
+    return () => media.removeEventListener('change', applyResolvedTheme);
+  }, [sagePrefs.theme, sagePrefs.ambientColor, sagePrefs.ambientIntensity]);
+
+  // Keep interactive UI clickable while allowing click-through on idle areas when enabled
+  useEffect(() => {
+    const isIdle = status === 'offline' || status === 'error';
+    if (!sagePrefs.clickThroughWhenIdle || !isIdle || showSettings || showSageSettings) {
+      void window.overwork.setIgnoreMouseEvents(false);
+      return;
+    }
+
+    let lastIgnored = false;
+    const onPointerMove = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      const overInteractive = Boolean(
+        target?.closest('button, input, select, .modal-card, .island-bar')
+      );
+      const shouldIgnore = !overInteractive;
+      if (shouldIgnore !== lastIgnored) {
+        lastIgnored = shouldIgnore;
+        void window.overwork.setIgnoreMouseEvents(shouldIgnore);
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      void window.overwork.setIgnoreMouseEvents(false);
+    };
+  }, [sagePrefs.clickThroughWhenIdle, status, showSettings, showSageSettings]);
 
   useThrottledBottomScroll(transcriptListRef, transcript);
   useThrottledBottomScroll(toolListRef, toolLogs);
@@ -298,7 +361,7 @@ export default function App() {
     setErrorBanner('');
     const client = ensureClient();
     client.setEchoGuard(echoGuard);
-    await client.start(apiKey, languageCode);
+    await client.start(apiKey, languageCode, sagePrefs.microphoneDeviceId);
   };
 
   const handleStopAutomation = async () => {
@@ -321,7 +384,20 @@ export default function App() {
     setScreenshotCount(0);
     const client = ensureClient();
     client.setEchoGuard(echoGuard);
-    await client.start(apiKey, languageCode);
+    await client.start(apiKey, languageCode, sagePrefs.microphoneDeviceId);
+  };
+
+  const handleUpdateSagePrefs = async (next: SagePrefs, micChanged = false) => {
+    setSagePrefs(next);
+    await window.overwork.setSagePrefs(next);
+
+    if (micChanged && (status === 'live' || status === 'connecting') && apiKey.trim()) {
+      const client = ensureClient();
+      client.setEchoGuard(echoGuard);
+      await client.stop();
+      setMicMuted(false);
+      await client.start(apiKey, languageCode, next.microphoneDeviceId);
+    }
   };
 
   const handleToggleEchoGuard = () => {
@@ -351,7 +427,7 @@ export default function App() {
       client.setEchoGuard(echoGuard);
       await client.stop();
       setMicMuted(false);
-      await client.start(trimmed, languageDraft);
+      await client.start(trimmed, languageDraft, sagePrefs.microphoneDeviceId);
     }
   };
 
@@ -380,6 +456,13 @@ export default function App() {
         <div className="brand-group">
           <div className="brand-mark">OA</div>
           <h1 className="brand-title">Overwork AI</h1>
+          <div className="island-bar" title="Sage Island Bar">
+            <span className="sage-ring" aria-hidden="true" />
+            <span className="island-bar-name">Sage</span>
+            <span className="island-bar-state">
+              {status === 'live' ? (aiSpeaking ? 'Speaking' : 'Listening') : 'Idle'}
+            </span>
+          </div>
         </div>
 
         <div className="header-controls">
@@ -398,6 +481,15 @@ export default function App() {
                 : STATUS_LABELS[status]}
             </span>
           </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowSageSettings(true)}
+          >
+            <SlidersHorizontal size={15} />
+            <span>Sage Settings</span>
+          </button>
 
           <button
             type="button"
@@ -616,6 +708,15 @@ export default function App() {
           <span>Stop</span>
         </button>
       </footer>
+
+      <SageSettings
+        open={showSageSettings}
+        prefs={sagePrefs}
+        connectionStatus={status}
+        aiSpeaking={aiSpeaking}
+        onClose={() => setShowSageSettings(false)}
+        onUpdatePrefs={(next, micChanged) => void handleUpdateSagePrefs(next, micChanged)}
+      />
 
       {showSettings && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Gemini API Key Settings">

@@ -177,7 +177,7 @@ export class MicrophoneStreamer {
   private lastChunkAudioSec = 0;
   private chunkCount = 0;
 
-  async start(onChunk: (info: MicChunkInfo) => void): Promise<void> {
+  async start(onChunk: (info: MicChunkInfo) => void, deviceId?: string): Promise<void> {
     this.stop();
     this.muted = false;
     this.lastBlockedLogMs = 0;
@@ -185,14 +185,19 @@ export class MicrophoneStreamer {
     this.lastChunkAudioSec = 0;
     this.chunkCount = 0;
 
+    const audioConstraints: MediaTrackConstraints = {
+      channelCount: 1,
+      sampleRate: 16000,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    if (deviceId && deviceId !== 'default') {
+      audioConstraints.deviceId = { ideal: deviceId };
+    }
+
     this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        sampleRate: 16000,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: audioConstraints,
     });
 
     this.audioCtx = new AudioContext({ sampleRate: 16000 });

@@ -68,12 +68,54 @@ export interface ToolExecResult {
   error?: string;
 }
 
+export type AppTheme = 'light' | 'dark' | 'system' | 'vivid';
+
+export type AmbientColor =
+  | 'cyber-neon'
+  | 'aurora-mint'
+  | 'sunset-flare'
+  | 'royal-indigo'
+  | 'electric-gold'
+  | 'studio-platinum'
+  | 'prism-rainbow';
+
+export type AmbientIntensity = 'low' | 'medium' | 'high';
+
+export interface SagePrefs {
+  theme: AppTheme;
+  ambientColor: AmbientColor;
+  ambientIntensity: AmbientIntensity;
+  clickThroughWhenIdle: boolean;
+  voiceConversations: boolean;
+  microphoneDeviceId: string;
+  softenOtherSound: boolean;
+  desktopVision: boolean;
+  launchAtLogin: boolean;
+  attachToTopEdge: boolean;
+}
+
+export const DEFAULT_SAGE_PREFS: SagePrefs = {
+  theme: 'system',
+  ambientColor: 'cyber-neon',
+  ambientIntensity: 'medium',
+  clickThroughWhenIdle: false,
+  voiceConversations: false,
+  microphoneDeviceId: 'default',
+  softenOtherSound: false,
+  desktopVision: true,
+  launchAtLogin: false,
+  attachToTopEdge: false,
+};
+
 export interface OverworkBridge {
   getApiKey: () => Promise<string>;
   setApiKey: (key: string) => Promise<void>;
   clearApiKey: () => Promise<void>;
   getLanguage: () => Promise<string>;
   setLanguage: (code: string) => Promise<void>;
+  getSagePrefs: () => Promise<SagePrefs>;
+  setSagePrefs: (prefs: SagePrefs) => Promise<void>;
+  setIgnoreMouseEvents: (ignore: boolean) => Promise<void>;
   getScreenSize: () => Promise<ScreenSize>;
   takeScreenshot: () => Promise<ScreenshotResult>;
   setAutomationActive: (active: boolean) => Promise<void>;

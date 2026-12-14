@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, desktopCapturer, ipcMain, screen as electronScreen, session, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import Store from 'electron-store';
@@ -11,9 +11,43 @@ import {
   screen as nutScreen,
 } from '@nut-tree-fork/nut-js';
 
+interface SagePrefs {
+  theme: 'light' | 'dark' | 'system' | 'vivid';
+  ambientColor:
+    | 'cyber-neon'
+    | 'aurora-mint'
+    | 'sunset-flare'
+    | 'royal-indigo'
+    | 'electric-gold'
+    | 'studio-platinum'
+    | 'prism-rainbow';
+  ambientIntensity: 'low' | 'medium' | 'high';
+  clickThroughWhenIdle: boolean;
+  voiceConversations: boolean;
+  microphoneDeviceId: string;
+  softenOtherSound: boolean;
+  desktopVision: boolean;
+  launchAtLogin: boolean;
+  attachToTopEdge: boolean;
+}
+
+const DEFAULT_SAGE_PREFS: SagePrefs = {
+  theme: 'system',
+  ambientColor: 'cyber-neon',
+  ambientIntensity: 'medium',
+  clickThroughWhenIdle: false,
+  voiceConversations: false,
+  microphoneDeviceId: 'default',
+  softenOtherSound: false,
+  desktopVision: true,
+  launchAtLogin: false,
+  attachToTopEdge: false,
+};
+
 interface ConfigSchema {
   geminiApiKey: string;
   languageCode: string;
+  sagePrefs: SagePrefs;
 }
 
 const store = new Store<ConfigSchema>({
@@ -21,8 +55,71 @@ const store = new Store<ConfigSchema>({
   defaults: {
     geminiApiKey: '',
     languageCode: '',
+    sagePrefs: DEFAULT_SAGE_PREFS,
   },
 });
+
+function sanitizeSagePrefs(raw: unknown): SagePrefs {
+  const input = raw && typeof raw === 'object' ? (raw as Partial<SagePrefs>) : {};
+  return {
+    theme:
+      input.theme === 'light' ||
+      input.theme === 'dark' ||
+      input.theme === 'system' ||
+      input.theme === 'vivid'
+        ? input.theme
+        : DEFAULT_SAGE_PREFS.theme,
+    ambientColor:
+      input.ambientColor === 'cyber-neon' ||
+      input.ambientColor === 'aurora-mint' ||
+      input.ambientColor === 'sunset-flare' ||
+      input.ambientColor === 'royal-indigo' ||
+      input.ambientColor === 'electric-gold' ||
+      input.ambientColor === 'studio-platinum' ||
+      input.ambientColor === 'prism-rainbow'
+        ? input.ambientColor
+        : DEFAULT_SAGE_PREFS.ambientColor,
+    ambientIntensity:
+      input.ambientIntensity === 'low' ||
+      input.ambientIntensity === 'medium' ||
+      input.ambientIntensity === 'high'
+        ? input.ambientIntensity
+        : DEFAULT_SAGE_PREFS.ambientIntensity,
+    clickThroughWhenIdle: Boolean(input.clickThroughWhenIdle),
+    voiceConversations: Boolean(input.voiceConversations),
+    microphoneDeviceId:
+      typeof input.microphoneDeviceId === 'string' && input.microphoneDeviceId.trim()
+        ? input.microphoneDeviceId.trim()
+        : DEFAULT_SAGE_PREFS.microphoneDeviceId,
+    softenOtherSound: Boolean(input.softenOtherSound),
+    desktopVision:
+      typeof input.desktopVision === 'boolean'
+        ? input.desktopVision
+        : DEFAULT_SAGE_PREFS.desktopVision,
+    launchAtLogin: Boolean(input.launchAtLogin),
+    attachToTopEdge: Boolean(input.attachToTopEdge),
+  };
+}
+
+function applySagePrefsToSystemAndWindow(prefs: SagePrefs): void {
+  try {
+    app.setLoginItemSettings({ openAtLogin: Boolean(prefs.launchAtLogin) });
+  } catch {
+    // Ignore login item errors in unsupported dev environments
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    // TODO: Point setIgnoreMouseEvents and setPosition to the dedicated Island Bar BrowserWindow once it exists.
+    mainWindow.setIgnoreMouseEvents(Boolean(prefs.clickThroughWhenIdle), { forward: true });
+
+    if (prefs.attachToTopEdge) {
+      const { workArea } = electronScreen.getPrimaryDisplay();
+      const [winWidth] = mainWindow.getSize();
+      const targetX = workArea.x + Math.max(0, Math.round((workArea.width - winWidth) / 2));
+      mainWindow.setPosition(targetX, workArea.y);
+    }
+  }
+}
 
 // Configure nut.js for responsive, reliable automation
 mouse.config.autoDelayMs = 25;
@@ -582,6 +679,24 @@ app.whenReady().then(() => {
     store.set('languageCode', typeof code === 'string' ? code.trim() : '');
   });
 
+  ipcMain.handle('settings:get-sage-prefs', () => {
+    const stored = store.get('sagePrefs', DEFAULT_SAGE_PREFS);
+    return sanitizeSagePrefs(stored);
+  });
+
+  ipcMain.handle('settings:set-sage-prefs', (_event, rawPrefs: SagePrefs) => {
+    const clean = sanitizeSagePrefs(rawPrefs);
+    store.set('sagePrefs', clean);
+    applySagePrefsToSystemAndWindow(clean);
+  });
+
+  ipcMain.handle('window:set-ignore-mouse-events', (_event, ignore: boolean) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      // TODO: Point setIgnoreMouseEvents to the dedicated Island Bar BrowserWindow once it exists.
+      mainWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    }
+  });
+
   ipcMain.handle('desktop:get-screen-size', async () => {
     const width = await nutScreen.width();
     const height = await nutScreen.height();
@@ -612,10 +727,12 @@ app.whenReady().then(() => {
   );
 
   createWindow();
+  applySagePrefsToSystemAndWindow(sanitizeSagePrefs(store.get('sagePrefs', DEFAULT_SAGE_PREFS)));
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
+  applySagePrefsToSystemAndWindow(sanitizeSagePrefs(store.get('sagePrefs', DEFAULT_SAGE_PREFS)));
     }
   });
 });
